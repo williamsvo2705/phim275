@@ -104,7 +104,10 @@ class UpdateManager(context: Context) {
                     current = URL(current, conn.getHeaderField("Location"))
                     conn.disconnect()
                 }
-                else -> throw IllegalStateException("HTTP $code")
+                else -> {
+                    conn.disconnect()
+                    throw IllegalStateException("HTTP $code")
+                }
             }
         }
         throw IllegalStateException("Quá nhiều lần chuyển hướng")

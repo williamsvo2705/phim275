@@ -101,6 +101,11 @@ class PlaybackStore(context: Context) {
 
     fun get(url: String): Playback? = all()[PlaybackCodec.key(url)]
 
+    /** Mọi vị trí đang nhớ (URL bỏ # → vị trí) — trang chủ dựng hàng "Xem tiếp" từ đây. */
+    fun snapshot(): Map<String, Playback> = all()
+
+    fun urls(): List<String> = all().keys.toList()
+
     /** [flush] = ghi ngay (tạm dừng, rời trang); còn lại gộp, tối đa mỗi 15 giây một lần. */
     fun record(url: String, positionSec: Double, durationSec: Double, flush: Boolean) {
         val now = System.currentTimeMillis()

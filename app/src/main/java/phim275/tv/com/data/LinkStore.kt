@@ -64,9 +64,12 @@ class LinkStore(context: Context, private val key: String, private val max: Int)
             url != null && (url.startsWith("http://") || url.startsWith("https://"))
 
         private val ERROR_TITLE = Regex(
-            """^(?:\(?\d{3}\)?\s*[-:–]?\s*)?(?:not found|forbidden|bad gateway|service unavailable|server error|page not found)\b""" +
-                """|^(?:error|lỗi)\s*\d{3}\b|^\d{3}\s*(?:not found|forbidden|error)\b|không tìm thấy trang|trang không tồn tại""" +
-                """|^(?:just a moment|attention required)""",
+            """^(?:\(?\d{3}\)?\s*[-:–]?\s*)?(?:not found|forbidden|bad gateway|service unavailable|server error|page not found|gateway time-?out|too many requests)\b""" +
+                """|^(?:error|lỗi)\s*\d{3,4}\b|^\d{3}\s*(?:not found|forbidden|error)\b|không tìm thấy trang|trang không tồn tại""" +
+                """|^(?:just a moment|attention required|access denied|checking your browser|one moment|please wait|vui lòng chờ|ddos-guard)""" +
+                // Trang lỗi của Cloudflare ("example.com | 522: Connection timed out"), trang chặn của nhà mạng, trang lỗi của app.
+                """|\|\s*5\d\d\s*:|^sorry, the website|^this site can.?t be reached|^problem loading page|^privacy error""" +
+                """|^(?:không kết nối được|không mở được trang|không tìm thấy trang web|trang tải quá lâu|mất kết nối mạng|kết nối không an toàn|địa chỉ không hợp lệ)$""",
             RegexOption.IGNORE_CASE,
         )
 

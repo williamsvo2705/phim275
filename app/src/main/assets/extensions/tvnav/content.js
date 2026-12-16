@@ -391,7 +391,19 @@
     const PLAYER_MIN_AREA = 0.18;       // trình phát chiếm ≥ 18% màn hình mới tính là "trang xem phim"
     const MEDIA_HINT_HIDE_MS = 3000;
 
+    // Danh sách khối bấm được của trang. Dựng lại tốn kém (quét cả trang, hỏi style hàng nghìn phần tử) nên giữ lại
+    // giữa các lần bấm phím và chỉ dựng lại khi trang thật sự đổi nội dung (xem MutationObserver bên dưới).
     let cache = null;
+    let cacheAt = 0;                // lúc dựng (performance.now)
+    let cacheStale = false;         // trang đã thêm / gỡ phần tử từ lúc dựng
+    let softDirty = false;          // trang chỉ đổi class / style từ lúc dựng
+    const CACHE_MIN_MS = 350;       // trang đổi DOM liên tục (video đang chạy, băng chuyền): không dựng lại dày hơn mức này
+    const CACHE_SOFT_MS = 1500;     // chỉ đổi class / style: danh sách gần như không đổi → dựng lại thưa
+    // Phần tử nào tự đặt cursor:pointer — nhớ lại để lần dựng sau chỉ hỏi style của phần tử mới.
+    let pointerMemo = new WeakMap();
+    let pointerMemoAt = 0;
+    let pointerSheets = -1;
+    const POINTER_MEMO_MS = 5000;   // CSS nạp muộn không tạo thay đổi DOM → bỏ kết quả cũ sau ít giây
     let current = null;
     let lastRect = null;            // vị trí khối đang chọn gần nhất (để chọn lại khối gần đó khi nó bị gỡ)
     let overlay = null;
@@ -414,8 +426,31 @@
     let settleTimer = null;
     let lastDialogCheck = 0;
     const DIALOG_CHECK_MS = 1000;       // trình phát đổi DOM liên tục khi đang phát → kiểm tra thưa (box 1GB)
-    new MutationObserver(( ) => {
-        cache = null;
+    /** Viền chọn / gợi ý do chính script này vẽ — không tính là trang đổi nội dung. */
+    const isOwnNode = n => n === overlay || n === hint;
+    new MutationObserver(records => {
+        // Trước đây mọi thay đổi — kể cả việc dời viền chọn của chính script này — đều xóa danh sách khối, nên phím
+        // nào cũng quét lại cả trang. Giờ bỏ qua thay đổi của viền và phân loại phần còn lại:
+        //   - thêm / gỡ phần tử, đổi href / hidden → danh sách có thể đổi
+        //   - chỉ đổi class / style (hiệu ứng, thanh tiến độ của trình phát) → hiếm khi đổi danh sách
+        let structural = false, soft = false;
+        for ( const r of records ) {
+            if ( overlay !== null && isOwnNode(r.target) ) { continue; }
+            if ( r.type === 'childList' ) {
+                // Chỉ đổi chữ (đồng hồ của trình phát, bộ đếm…) hoặc gắn / gỡ viền của script → danh sách không đổi.
+                let elements = false;
+                for ( const n of r.addedNodes ) { if ( n.nodeType === 1 && n !== overlay ) { elements = true; break; } }
+                if ( !elements ) {
+                    for ( const n of r.removedNodes ) { if ( n.nodeType === 1 && n !== overlay ) { elements = true; break; } }
+                }
+                if ( !elements ) { continue; }
+                structural = true;
+                break;
+            }
+            if ( r.attributeName === 'href' || r.attributeName === 'hidden' ) { structural = true; break; }
+            soft = true;
+        }
+        if ( structural ) { cacheStale = true; } else if ( soft ) { softDirty = true; } else { return; }
         if ( settleTimer === null ) { settleTimer = setTimeout(onDomSettled, SETTLE_MS); }
     }).observe(document.documentElement, {
         childList: true, subtree: true, attributes: true, attributeFilter: [ 'class', 'style', 'hidden', 'href' ],
@@ -429,9 +464,25 @@
         return false;
     }
 
+    // Dựng sẵn danh sách khối lúc trình duyệt rảnh (trang vừa tải xong, hoặc trang vừa đổi nội dung trong lúc người
+    // xem đang bấm phím) → phím kế tiếp phản hồi ngay, không phải chờ quét trang.
+    let lastKeyAt = 0;
+    let warmQueued = false;
+    const WARM_AFTER_KEY_MS = 8000;
+    function warmBlocks() {
+        if ( warmQueued ) { return; }
+        warmQueued = true;
+        const run = ( ) => {
+            warmQueued = false;
+            if ( !isFullscreen() && !videoPlaying() ) { collect(); }
+        };
+        if ( typeof requestIdleCallback === 'function' ) { requestIdleCallback(run, { timeout: 1500 }); } else { setTimeout(run, 200); }
+    }
+
     function onDomSettled() {
         settleTimer = null;
         const busy = videoPlaying();
+        if ( !busy && (cacheStale || softDirty) && Date.now() - lastKeyAt < WARM_AFTER_KEY_MS ) { warmBlocks(); }
         if ( current !== null && (busy ? !current.isConnected : !isAlive(current)) ) {
             current = null;
             drawOverlay();
@@ -447,6 +498,7 @@
             lastHref = location.href;
             schedulePlayerPick();
             scheduleNextCheck();
+            schedulePageMeta();
             scheduleAutoplay(); // trang SPA: tập mới hiện ra mà không tải lại
         }
     }
@@ -541,34 +593,62 @@
         return best;
     }
 
+    /** Phần tử tự đặt cursor:pointer (có nhớ kết quả). */
+    function hasPointer(el) {
+        let v = pointerMemo.get(el);
+        if ( v === undefined ) {
+            v = getComputedStyle(el).cursor === 'pointer';
+            pointerMemo.set(el, v);
+        }
+        return v;
+    }
+
+    /** Buộc dựng lại danh sách khối ở lần bấm phím tới (vừa bấm vào trang: menu, hộp thoại có thể mở ra). */
+    function invalidateBlocks() {
+        cacheStale = true;
+        cacheAt = 0;
+    }
+
     function collect() {
-        if ( cache !== null ) { return cache; }
+        const now = performance.now();
+        if ( cache !== null ) {
+            const age = now - cacheAt;
+            if ( !(cacheStale && age >= CACHE_MIN_MS) && !(softDirty && age >= CACHE_SOFT_MS) ) { return cache; }
+        }
+        // Đổi class / style có thể đổi cả con trỏ chuột; CSS nạp thêm cũng vậy → hỏi lại style.
+        const sheets = document.styleSheets.length;
+        if ( softDirty || sheets !== pointerSheets || now - pointerMemoAt > POINTER_MEMO_MS ) {
+            pointerMemo = new WeakMap();
+            pointerMemoAt = now;
+            pointerSheets = sheets;
+        }
         const set = new Set(document.querySelectorAll(SELECTOR));
         const extra = document.querySelectorAll(POINTER_TAGS);
         const n = Math.min(extra.length, MAX_POINTER_SCAN);
         for ( let i = 0; i < n; i++ ) {
             const el = extra[i];
-            if ( set.has(el) ) { continue; }
-            if ( getComputedStyle(el).cursor !== 'pointer' ) { continue; }
+            if ( set.has(el) || !hasPointer(el) ) { continue; }
             const p = el.parentElement;
             // cursor được kế thừa: chỉ lấy phần tử tự đặt pointer (gốc của vùng bấm được).
-            if ( p !== null && getComputedStyle(p).cursor === 'pointer' ) { continue; }
+            if ( p !== null && hasPointer(p) ) { continue; }
             set.add(el);
         }
         // Bỏ phần tử con nằm trong một phần tử bấm được có kích thước tương đương (giữ lớp ngoài).
         const list = [];
         for ( const el of set ) {
-            const r = el.getBoundingClientRect();
             let covered = false;
             for ( let p = el.parentElement; p !== null; p = p.parentElement ) {
                 if ( set.has(p) ) {
-                    covered = area(p.getBoundingClientRect()) <= area(r) * 3;
+                    covered = area(p.getBoundingClientRect()) <= area(el.getBoundingClientRect()) * 3;
                     break;
                 }
             }
             if ( !covered ) { list.push(el); }
         }
         cache = list;
+        cacheAt = now;
+        cacheStale = false;
+        softDirty = false;
         return list;
     }
 
@@ -656,13 +736,24 @@
             return;
         }
         const cur = current.getBoundingClientRect();
-        let best = null, bestRect = null, bestScore = Infinity;
+        // Chấm điểm bằng vị trí trước (rẻ), rồi mới kiểm tra "có bấm được không" (hỏi style + dò phần tử trên cùng —
+        // đắt) lần lượt từ ứng viên tốt nhất. Trước đây kiểm tra hết mọi khối của trang ở mỗi lần bấm phím.
+        const cands = [];
         for ( const el of list ) {
-            if ( el === current || el.contains(current) || current.contains(el) ) { continue; }
+            if ( el === current ) { continue; }
             const r = el.getBoundingClientRect();
-            if ( !isUsable(el, r) ) { continue; }
+            if ( r.width < 6 || r.height < 6 ) { continue; }
             const s = score(cur, r, dir);
-            if ( s < bestScore ) { bestScore = s; best = el; bestRect = r; }
+            if ( s === Infinity ) { continue; }
+            cands.push({ el, r, s });
+        }
+        cands.sort((a, b) => a.s - b.s);
+        let best = null, bestRect = null;
+        for ( const c of cands ) {
+            if ( c.el.contains(current) || current.contains(c.el) || !isUsable(c.el, c.r) ) { continue; }
+            best = c.el;
+            bestRect = c.r;
+            break;
         }
         if ( best === null ) { scrollPage(dir); return; }
         // Phần tử kế tiếp quá xa (vd. đoạn văn dài) → cuộn để đọc thay vì nhảy cóc.
@@ -695,16 +786,17 @@
         try { el.contentWindow.postMessage({ [DIALOG_KEY_TAG]: what }, '*'); } catch { }
     }
 
+    const RING_TRANSITION = 'transform .11s ease-out,width .11s ease-out,height .11s ease-out,opacity .4s ease';
     function ensureOverlay() {
         if ( overlay !== null && overlay.isConnected ) { return overlay; }
         overlay = document.createElement('div');
         overlay.setAttribute('aria-hidden', 'true');
+        // Dời viền bằng transform (GPU tự ghép, không bắt trang tính lại bố cục ở từng khung hình).
         overlay.style.cssText = [
-            'position:fixed', 'z-index:2147483647', 'pointer-events:none', 'box-sizing:border-box',
-            'border:4px solid #e50914', 'border-radius:10px',
-            'box-shadow:0 0 0 3px rgba(255,255,255,.85),0 0 22px 4px rgba(229,9,20,.75)',
-            'transition:left .12s ease,top .12s ease,width .12s ease,height .12s ease',
-            'transition:left .12s ease,top .12s ease,width .12s ease,height .12s ease,opacity .4s ease',
+            'position:fixed', 'left:0', 'top:0', 'z-index:2147483647', 'pointer-events:none', 'box-sizing:border-box',
+            'border:3px solid #fff', 'border-radius:12px',
+            'box-shadow:0 0 0 3px #e50914,0 0 0 5px rgba(0,0,0,.45),0 0 24px 6px rgba(229,9,20,.55)',
+            'will-change:transform', `transition:${RING_TRANSITION}`,
             'display:none',
         ].join(';');
         hint = document.createElement('div');
@@ -727,12 +819,15 @@
         const r = current.getBoundingClientRect();
         if ( r.width > 0 ) { lastRect = r; }
         const o = ensureOverlay();
-        const pad = 4;
-        o.style.left = `${r.left - pad}px`;
-        o.style.top = `${r.top - pad}px`;
-        o.style.width = `${r.width + pad * 2}px`;
-        o.style.height = `${r.height + pad * 2}px`;
+        const pad = 5;
+        const wasHidden = o.style.display === 'none';
+        // Vừa hiện lại: đặt thẳng vào chỗ mới (không trượt từ vị trí cũ ở trang trước).
+        if ( wasHidden ) { o.style.transition = 'none'; }
+        o.style.transform = `translate3d(${Math.round(r.left - pad)}px,${Math.round(r.top - pad)}px,0)`;
+        o.style.width = `${Math.round(r.width + pad * 2)}px`;
+        o.style.height = `${Math.round(r.height + pad * 2)}px`;
         o.style.display = 'block';
+        if ( wasHidden ) { requestAnimationFrame(( ) => { if ( overlay !== null ) { overlay.style.transition = RING_TRANSITION; } }); }
     }
 
     /** Hiện viền (và gợi ý nếu là khối video); khối video thì tự mờ đi sau vài giây để không che phim. */
@@ -812,6 +907,7 @@
     function activate() {
         const el = current;
         if ( el === null || !isAlive(el) ) { return; }
+        invalidateBlocks();
         const r = el.getBoundingClientRect();
         const vv = window.visualViewport;
         const vx = vv ? vv.offsetLeft : 0, vy = vv ? vv.offsetTop : 0;
@@ -887,6 +983,7 @@
         const editing = isEditing(ae);
         const dir = DIRS[key];
         if ( dir !== undefined ) {
+            lastKeyAt = Date.now();
             // Đang gõ chữ: ◀ ▶ di chuyển con trỏ chữ; ▲ ▼ rời khỏi ô (trừ ô nhiều dòng).
             if ( editing && (dir === 'left' || dir === 'right' || ae.tagName === 'TEXTAREA' || ae.isContentEditable) ) { return false; }
             if ( editing ) { ae.blur(); }
@@ -1000,12 +1097,57 @@
         return n;
     }
 
+    /** Ô của tập đang xem trong danh sách tập (ô trỏ tới đúng trang này, hoặc ô được trang đánh dấu). */
+    function currentEpisodeItem(items, here) {
+        return items.find(e => e.el.tagName === 'A' && pageKey(e.el.href) === here) || items.find(e => isActiveEp(e.el));
+    }
+
+    /** Số tập đang xem (0 = không rõ / phim lẻ): theo địa chỉ trang, rồi tới danh sách tập. */
+    function currentEpisode() {
+        const n = urlEpisode();
+        if ( n !== null ) { return n; }
+        if ( findPlayer() === null ) { return 0; } // không phải trang xem phim: ô "2" đang chọn có thể là số trang
+        const cur = currentEpisodeItem(episodeItems(), pageKey(location.href));
+        return cur !== undefined ? cur.n : 0;
+    }
+
+    // ── Thông tin trang cho trang chủ của app (ảnh bìa, tên phim, số tập) ──
+    // App dùng để dựng hàng "Xem tiếp" / "Phim đã lưu" có ảnh như ứng dụng xem phim, không phải danh sách link.
+    const META_CHECK_MS = [ 900, 4000 ];
+    let metaSent = '';
+    function reportPageMeta() {
+        if ( !/^https?:$/.test(location.protocol) ) { return; }
+        const attr = (sel, name) => {
+            const el = document.querySelector(sel);
+            return el !== null ? (el.getAttribute(name) || '').trim() : '';
+        };
+        const abs = u => {
+            if ( u === '' ) { return ''; }
+            try { const x = new URL(u, location.href); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch { return ''; }
+        };
+        let image = abs(attr('meta[property="og:image"]', 'content') || attr('meta[name="og:image"]', 'content') ||
+            attr('meta[name="twitter:image"]', 'content') || attr('meta[property="twitter:image"]', 'content') ||
+            attr('link[rel="image_src"]', 'href'));
+        if ( image === '' ) { image = abs(attr('video[poster]', 'poster')); }
+        if ( image.length > 600 ) { image = ''; }
+        const title = (attr('meta[property="og:title"]', 'content') || document.title || '').slice(0, 200);
+        let ep = 0;
+        try { ep = currentEpisode(); } catch { }
+        const key = `${location.href}|${image}|${title}|${ep}`;
+        if ( key === metaSent ) { return; }
+        metaSent = key;
+        notifyApp({ type: 'pageMeta', top: location.href, image, title, ep });
+    }
+    function schedulePageMeta() {
+        for ( const ms of META_CHECK_MS ) { setTimeout(reportPageMeta, ms); }
+    }
+
     /** { el, label } của tập kế tiếp, hoặc null. */
     function findNextEpisode() {
         const here = pageKey(location.href);
         const items = episodeItems();
         // 1) Danh sách tập, biết chắc tập đang xem (ô trỏ tới đúng trang này, hoặc ô được đánh dấu).
-        const cur = items.find(e => e.el.tagName === 'A' && pageKey(e.el.href) === here) || items.find(e => isActiveEp(e.el));
+        const cur = currentEpisodeItem(items, here);
         if ( cur !== undefined ) {
             const next = nextIn(items, cur.n, groupOf(cur.el));
             if ( next !== null ) { return next; }
@@ -1049,7 +1191,7 @@
         for ( const ms of NEXT_CHECK_MS ) { setTimeout(reportNextEpisode, ms); }
     }
     // Trình phát nạp muộn (sau khi bấm "Xem phim") → kiểm tra lại khi video bắt đầu phát.
-    addEventListener('playing', ( ) => { if ( nextLabel === null ) { reportNextEpisode(); } }, true);
+    addEventListener('playing', ( ) => { if ( nextLabel === null ) { reportNextEpisode(); } setTimeout(reportPageMeta, 300); }, true);
 
     function goNextEpisode(forceFullscreen) {
         const found = findNextEpisode();
@@ -1233,13 +1375,18 @@
         return Promise.resolve({ sources: list.map(s => ({ l: s.label, a: s.active })) });
     });
 
-    if ( document.readyState === 'complete' ) {
-        schedulePlayerPick();
-        scheduleNextCheck();
-        scheduleAutoplay();
-    } else {
-        addEventListener('load', ( ) => { schedulePlayerPick(); scheduleNextCheck(); scheduleAutoplay(); }, { once: true });
+    // Trang chính đã thật sự lên hình (Gecko chỉ chạy tiếp các khung sau khi khung trước đã vẽ ra màn hình) → app tắt
+    // màn hình chờ lúc khởi động đúng lúc, không để lộ khoảng trống.
+    if ( window.top === window && /^https?:$/.test(location.protocol) ) {
+        let frames = 0;
+        const painted = ( ) => {
+            if ( ++frames < 4 ) { requestAnimationFrame(painted); } else { notifyApp({ type: 'painted' }); }
+        };
+        requestAnimationFrame(painted);
     }
+
+    const onPageReady = ( ) => { schedulePlayerPick(); scheduleNextCheck(); schedulePageMeta(); scheduleAutoplay(); setTimeout(warmBlocks, 400); };
+    if ( document.readyState === 'complete' ) { onPageReady(); } else { addEventListener('load', onPageReady, { once: true }); }
 
     addEventListener('keydown', ev => {
         if ( ev.altKey || ev.ctrlKey || ev.metaKey ) { return; }

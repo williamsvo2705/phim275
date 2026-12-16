@@ -69,14 +69,16 @@ class TabManager(
      */
     fun restore(entries: List<Triple<String, String?, Boolean>>, currentIndex: Int) {
         if (entries.isEmpty()) return
-        entries.takeLast(maxTabs).forEach { (url, title, desktop) ->
+        // Nhiều tab hơn giới hạn → giữ các tab cuối; chỉ số tab đang xem phải lùi theo số tab bị bỏ.
+        val dropped = (entries.size - maxTabs).coerceAtLeast(0)
+        entries.drop(dropped).forEach { (url, title, desktop) ->
             _tabs += BrowserTab(nextId++).also {
                 it.url = url
                 it.title = title
                 it.desktopMode = desktop
             }
         }
-        select(_tabs[currentIndex.coerceIn(0, _tabs.size - 1)])
+        select(_tabs[(currentIndex - dropped).coerceIn(0, _tabs.size - 1)])
         listener.onTabsChanged()
     }
 

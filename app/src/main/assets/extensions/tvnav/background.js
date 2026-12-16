@@ -5,13 +5,14 @@
 //   mediaPos         : vị trí video chính đang xem (app nhớ để xem tiếp đúng chỗ)
 //   mediaResume      : video vừa phát → hỏi app vị trí cần tua tới (trả về giây, 0 = từ đầu)
 //   nextEp           : trang xem phim có tập kế tiếp (tên tập, null = không có) → app hiện thẻ "Tập tiếp theo"
+//   pageMeta         : ảnh bìa, tên phim, số tập của trang → app dựng trang chủ có ảnh
 // Chiều ngược lại (app → trang) qua port native: { id, type: 'video', cmd: 'info' | 'rate' | 'level', value }
 //   → chuyển tới mọi frame của tab đang xem; frame có video chính trả lời trạng thái trình phát.
 //   { id, type: 'stream' } → luồng (playlist HLS / file video) của video chính để app phát bằng trình phát mượt.
 // GPLv3 — https://github.com/williamsvo2705/phim275
 'use strict';
 
-const FORWARDED = new Set([ 'tap', 'pseudoFullscreen', 'context', 'mediaPos', 'mediaResume', 'nextEp' ]);
+const FORWARDED = new Set([ 'tap', 'pseudoFullscreen', 'context', 'mediaPos', 'mediaResume', 'nextEp', 'pageMeta', 'painted' ]);
 
 browser.runtime.onMessage.addListener((msg, sender) => {
     if ( msg instanceof Object === false || !FORWARDED.has(msg.type) ) { return; }

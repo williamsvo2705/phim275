@@ -14,6 +14,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Base64
 import android.speech.RecognizerIntent
 import android.text.SpannableString
 import android.text.Spanned
@@ -73,8 +74,11 @@ import phim275.tv.com.cursor.CursorView
 import phim275.tv.com.data.AppSettings
 import phim275.tv.com.data.AppSettings.NavMode
 import phim275.tv.com.data.DeviceProfile
+import phim275.tv.com.data.HomeFeed
 import phim275.tv.com.data.LinkStore
 import phim275.tv.com.data.NextEpisodePolicy
+import phim275.tv.com.data.PageMetaCodec
+import phim275.tv.com.data.PageMetaStore
 import phim275.tv.com.data.PlaybackCodec
 import phim275.tv.com.data.PlaybackStore
 import phim275.tv.com.data.PlayerOptions
@@ -88,6 +92,7 @@ import phim275.tv.com.data.SessionCodec
 import phim275.tv.com.data.SessionStore
 import phim275.tv.com.data.SmoothResult
 import phim275.tv.com.data.SmoothStream
+import phim275.tv.com.data.TitleCleaner
 import phim275.tv.com.player.SmoothPlayerActivity
 import org.mozilla.geckoview.MediaSession
 import phim275.tv.com.diag.CrashLog
@@ -103,6 +108,7 @@ import phim275.tv.com.update.ApkInstaller
 import phim275.tv.com.update.UpdateInfo
 import phim275.tv.com.update.UpdateManager
 import java.net.URLEncoder
+import java.util.concurrent.Executors
 
 class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener, SmoothPlayerActivity.Companion.Host {
 
@@ -126,6 +132,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
     private lateinit var bookmarks: LinkStore
     private lateinit var history: LinkStore
     private lateinit var playback: PlaybackStore
+    private lateinit var pageMeta: PageMetaStore
     private lateinit var sessionStore: SessionStore
     private lateinit var diagnostics: Diagnostics
     private lateinit var updater: UpdateManager
@@ -145,6 +152,10 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
     private var topPushAccumPx = 0f
     private var blockedPopupUrl: String? = null
     private var blockedPopupAtMs = 0L
+    private var lastSpatialMoveMs = 0L
+    /** Trang vừa tải lỗi (app hiện trang lỗi riêng) → không ghi tiêu đề trang lỗi vào lịch sử. */
+    private var loadErrorUrl: String? = null
+    private var loadErrorAtMs = 0L
 
     /** Tập kế tiếp theo trang (URL bỏ #) do extension tvnav tìm thấy; vài trang gần nhất. */
     private val nextEpisodes = LinkedHashMap<String, String>()
@@ -205,35 +216,75 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         }
         beforePanel()
         panel.show(text.ifBlank { "Liên kết" }.take(60), SitePolicy.hostOf(href) ?: href.take(60)) {
-            listOf(PanelSection(null, homeTileItems(href) + linkItems(href, text) + PanelItem("Menu trang…", R.drawable.ic_menu) { showMainMenu() }))
+            val items = if (isHome(currentUrl)) homeCardItems(href, text) else linkItems(href, text)
+            listOf(PanelSection(null, items + PanelItem("Menu…", R.drawable.ic_menu) { showMainMenu() }))
         }
     }
 
-    /** Giữ OK trên ô của trang chủ: xóa nhanh ô "Xem tiếp" (lịch sử + vị trí đang xem) hoặc ô bookmark. */
-    private fun homeTileItems(href: String): List<PanelItem> {
-        if (currentUrl?.startsWith(HOME_URL) != true) return emptyList()
+    /** Tên phim gọn của một trang đã mở (theo tiêu đề trong lịch sử / thông tin trang), kèm khóa gộp bộ phim. */
+    private fun seriesOf(url: String): Pair<String, String>? {
+        val key = PlaybackCodec.key(url)
+        val title = history.all().firstOrNull { PlaybackCodec.key(it.url) == key && !LinkStore.isErrorTitle(it.title) }?.title
+            ?: pageMeta.get(url)?.title?.takeIf { it.isNotBlank() }
+            ?: return null
+        val host = HomeFeed.hostOf(url)
+        val name = TitleCleaner.clean(title, host).name
+        return name to "$host|${TitleCleaner.seriesKey(name)}"
+    }
+
+    /** Các trang thuộc cùng bộ phim với thẻ [href] trên trang chủ (các tập khác, trang giới thiệu phim). */
+    private fun sameSeries(href: String): (String) -> Boolean {
+        val hrefKey = PlaybackCodec.key(href)
+        // Thẻ "tập mới": href là tập chưa mở lần nào → lần theo tập vừa xem xong trỏ tới nó.
+        val anchor = if (seriesOf(href) != null) {
+            href
+        } else {
+            pageMeta.all().entries.firstOrNull { PlaybackCodec.key(it.value.nextUrl) == hrefKey }?.key ?: href
+        }
+        val series = seriesOf(anchor)?.second
+        return { url -> PlaybackCodec.key(url) == hrefKey || (series != null && seriesOf(url)?.second == series) }
+    }
+
+    /** Giữ OK trên một thẻ của trang chủ: xem tiếp / mở trang, lưu phim, xóa khỏi "Xem tiếp" hay lịch sử. */
+    private fun homeCardItems(href: String, title: String): List<PanelItem> {
         val items = mutableListOf<PanelItem>()
-        val seen = history.all().firstOrNull { it.url == href }
-        if (seen != null) {
-            items += PanelItem("Xóa khỏi Xem tiếp", R.drawable.ic_close) {
-                // Trang chủ gộp các trang cùng tiêu đề (trang phim + trang tập) thành một ô → xóa cả nhóm.
-                val group = history.all().filter { it.url == href || (seen.title.isNotBlank() && it.title == seen.title) }
-                group.forEach {
-                    history.remove(it.url)
-                    playback.remove(it.url)
-                }
-                panel.hide()
-                showToast("Đã xóa \"${seen.title.ifBlank { href }.take(40)}\" khỏi Xem tiếp")
-                currentSession?.loadUri(homeUrl()) // vẽ lại trang chủ
+        val inSeries = sameSeries(href)
+        val watching = playback.urls().filter(inSeries)
+        val finished = pageMeta.all().filter { it.value.finishedMs > 0 && inSeries(it.key) }.keys.toList()
+        if (watching.isNotEmpty() || finished.isNotEmpty()) {
+            items += PanelItem("Xem tiếp", R.drawable.ic_forward, value = "tự phát toàn màn hình", accent = true) { playFromHome(href, title) }
+        }
+        items += PanelItem("Mở trang", R.drawable.ic_open) { currentSession?.loadUri(href) }
+        items += PanelItem("Mở trong tab mới", R.drawable.ic_add) { tabs.newTab(href, settings.desktopModeDefault) }
+        if (bookmarks.contains(href)) {
+            items += PanelItem("Bỏ lưu", R.drawable.ic_star) {
+                bookmarks.remove(href)
+                showToast("Đã bỏ lưu")
+                refreshHome()
+            }
+        } else {
+            items += PanelItem("Lưu phim này", R.drawable.ic_star_border) {
+                bookmarks.add(href, title.ifBlank { null })
+                showToast("★ Đã lưu — xem ở hàng “Phim đã lưu”")
+                refreshHome()
             }
         }
-        if (bookmarks.contains(href)) {
-            items += PanelItem("Xóa khỏi bookmark", R.drawable.ic_close) {
-                bookmarks.remove(href)
-                panel.hide()
-                showToast("Đã xóa khỏi bookmark")
-                currentSession?.loadUri(homeUrl())
-                updateBookmarkButton()
+        if (watching.isNotEmpty() || finished.isNotEmpty()) {
+            items += PanelItem("Xóa khỏi Xem tiếp", R.drawable.ic_close) {
+                watching.forEach { playback.remove(it) }
+                finished.forEach { url -> pageMeta.update(url) { it.copy(finishedMs = 0L) } }
+                showToast("Đã xóa “${title.ifBlank { href }.take(40)}” khỏi Xem tiếp")
+                refreshHome()
+            }
+        }
+        val visited = history.all().map { it.url }.filter(inSeries)
+        if (visited.isNotEmpty()) {
+            items += PanelItem("Xóa khỏi lịch sử", R.drawable.ic_clean) {
+                visited.forEach { history.remove(it) }
+                watching.forEach { playback.remove(it) }
+                finished.forEach { url -> pageMeta.update(url) { it.copy(finishedMs = 0L) } }
+                showToast("Đã xóa khỏi lịch sử")
+                refreshHome()
             }
         }
         return items
@@ -252,11 +303,13 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         bookmarks = LinkStore.bookmarks(this)
         history = LinkStore.history(this)
         playback = PlaybackStore(this)
+        pageMeta = PageMetaStore(this)
         sessionStore = SessionStore(this)
         updater = UpdateManager(this)
         setContentView(R.layout.activity_main)
 
         geckoView = findViewById(R.id.gecko_view)
+        geckoView.coverUntilFirstPaint(getColor(R.color.bg))
         cursorView = findViewById(R.id.cursor)
         toolbar = findViewById(R.id.toolbar)
         urlBar = findViewById(R.id.url_bar)
@@ -296,6 +349,8 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         TvNavBridge.playbackListener = ::onPlaybackPosition
         TvNavBridge.resumeProvider = ::resumePositionFor
         TvNavBridge.nextEpisodeListener = ::onNextEpisode
+        TvNavBridge.pageMetaListener = ::onPageMeta
+        TvNavBridge.paintedListener = ::hideSplash
         SmoothPlayerActivity.host = this
         if (settings.smoothFailedVersion != BuildConfig.VERSION_CODE) { // bản mới có thể đã phát được các trang từng lỗi
             settings.smoothFailedHosts = emptySet()
@@ -305,7 +360,8 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         // Mở lại các tab lần trước (sau khi cập nhật / Android đóng app vì thiếu RAM).
         val saved = if (settings.restoreTabs) sessionStore.load() else null
         if (saved != null) {
-            tabs.restore(saved.tabs.map { Triple(it.url, it.title, it.desktopMode) }, saved.currentIndex)
+            // Trang chủ lưu không kèm dữ liệu (#…) → mở lại với danh sách "Xem tiếp" mới nhất.
+            tabs.restore(saved.tabs.map { Triple(if (isHome(it.url)) homeUrl() else it.url, it.title, it.desktopMode) }, saved.currentIndex)
         }
         val startUrl = intent?.dataString
         if (startUrl != null) {
@@ -314,6 +370,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             tabs.newTab(homeUrl(), settings.desktopModeDefault)
         }
         enterPageMode()
+        showSplash()
         scheduleAutoUpdateCheck()
         if (!settings.onboardingDone) showOnboarding()
     }
@@ -323,7 +380,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         val restorable = tabs.tabs.filter { SessionCodec.isRestorable(it.url) }
         if (restorable.isEmpty()) return
         val current = restorable.indexOf(currentTab).coerceAtLeast(0)
-        sessionStore.save(SavedSession(restorable.map { SavedTab(it.url!!, it.title, it.desktopMode) }, current))
+        sessionStore.save(SavedSession(restorable.map { SavedTab(if (isHome(it.url)) HOME_URL else it.url!!, it.title, it.desktopMode) }, current))
     }
 
     /** Đang phát video → không cho trình bảo vệ màn hình của TV bật lên giữa phim. */
@@ -386,6 +443,8 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         TvNavBridge.playbackListener = null
         TvNavBridge.resumeProvider = null
         TvNavBridge.nextEpisodeListener = null
+        TvNavBridge.pageMetaListener = null
+        TvNavBridge.paintedListener = null
         if (SmoothPlayerActivity.host === this) SmoothPlayerActivity.host = null
         handler.removeCallbacks(flushSeek)
         handler.removeCallbacks(nextCountdownTick)
@@ -540,6 +599,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         progress.visibility = View.GONE
         renderUrlBar(tab.url) // đổi tab → luôn hiện URL của tab mới
         hideNextCard()
+        applyNavMode()
         updateTabButton()
         updateBookmarkButton()
     }
@@ -599,6 +659,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             if (tabs.isCurrent(session)) {
                 renderUrlBar(url)
                 updateBookmarkButton()
+                applyNavMode() // trang chủ luôn điều khiển kiểu chuyển khối
                 if (nextCardPage != null && nextCardPage != url?.let { PlaybackCodec.key(it) }) hideNextCard()
             }
         }
@@ -613,18 +674,9 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
 
         override fun onLoadRequest(session: GeckoSession, request: NavigationDelegate.LoadRequest): GeckoResult<AllowOrDeny>? {
             val uri = request.uri
-            // Lệnh nội bộ từ trang chủ: phim275://search, phim275://update, phim275://context?href=…&text=… (giữ OK trên ô).
+            // Lệnh nội bộ từ trang chủ (phim275://search, phim275://play?u=…) — xem handleAppCommand.
             if (uri.startsWith("phim275:")) {
-                handler.post {
-                    when {
-                        uri.startsWith("phim275://context") -> {
-                            val q = Uri.parse(uri)
-                            onBlockContext(q.getQueryParameter("href")?.takeIf { it.isNotBlank() }, q.getQueryParameter("text").orEmpty(), q.getQueryParameter("media") == "1")
-                        }
-                        uri.contains("update") -> checkForUpdates(silent = false)
-                        else -> showTextEntryDialog(forPage = false)
-                    }
-                }
+                handler.post { handleAppCommand(uri) }
                 return GeckoResult.deny()
             }
             if (SitePolicy.isExternalAppScheme(uri)) {
@@ -648,8 +700,34 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             return null
         }
 
-        override fun onLoadError(session: GeckoSession, uri: String?, error: WebRequestError): GeckoResult<String>? =
-            GeckoResult.fromValue(ErrorPages.dataUri(uri, error))
+        override fun onLoadError(session: GeckoSession, uri: String?, error: WebRequestError): GeckoResult<String>? {
+            loadErrorUrl = uri
+            loadErrorAtMs = SystemClock.uptimeMillis()
+            return GeckoResult.fromValue(ErrorPages.dataUri(uri, error))
+        }
+    }
+
+    /** Lệnh từ trang chủ của app (trang điều hướng tới phim275://…; app chặn lại và xử lý ở đây). */
+    private fun handleAppCommand(uri: String) {
+        val q = Uri.parse(uri)
+        when (q.host.orEmpty().lowercase()) {
+            "context" -> onBlockContext(q.getQueryParameter("href")?.takeIf { it.isNotBlank() }, q.getQueryParameter("text").orEmpty(), q.getQueryParameter("media") == "1")
+            "menu" -> { // giữ OK trên mục không phải phim
+                awaitingBlockMenu = false
+                handler.removeCallbacks(blockMenuFallback)
+                showMainMenu()
+            }
+            "home" -> refreshHome()
+            "ready" -> hideSplash() // trang chủ đã lên hình
+            "play" -> q.getQueryParameter("u")?.takeIf { LinkStore.isRecordable(it) }?.let { playFromHome(it, q.getQueryParameter("t")) }
+            "update" -> checkForUpdates(silent = false)
+            "voice" -> startVoiceSearch()
+            "history" -> showHistoryMenu()
+            "bookmarks" -> showBookmarksMenu()
+            "settings" -> showSettingsMenu()
+            "help" -> showOnboarding()
+            else -> showTextEntryDialog(forPage = false) // phim275://search
+        }
     }
 
     private val progressDelegate = object : GeckoSession.ProgressDelegate {
@@ -667,6 +745,8 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         override fun onPageStop(session: GeckoSession, success: Boolean) {
             if (!tabs.isCurrent(session)) return
             progress.visibility = View.GONE
+            // Trang lỗi, about:… không tự báo "đã lên hình" được → tắt màn hình chờ khi tải xong.
+            if (splash != null && !reportsPaint(currentUrl)) hideSplash()
             // Trang mới tạo lại nạp about:blank trước → chỉ xử lý khi trang thật (http/https) tải xong.
             val realPage = currentUrl?.startsWith("http") == true
             if (realPage) resumeAfterKill?.let { fs ->
@@ -688,7 +768,18 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             val tab = tabs.tabOf(session) ?: return
             tab.title = title
             val url = tab.url
-            if (LinkStore.isRecordable(url)) history.add(url!!, title)
+            if (!LinkStore.isRecordable(url) || LinkStore.isErrorTitle(title)) return
+            // Trang lỗi của app hiện dưới địa chỉ trang hỏng → không coi là một trang đã xem.
+            if (url == loadErrorUrl && SystemClock.uptimeMillis() - loadErrorAtMs < LOAD_ERROR_WINDOW_MS) return
+            history.add(url!!, title)
+        }
+
+        /**
+         * Gecko báo khung đầu tiên khi mới chỉ tô nền, nội dung lên sau đó vài giây (máy yếu) → màn hình chờ tắt theo
+         * tín hiệu "đã lên hình" của chính trang (trang chủ / tvnav); đây chỉ là lưới an toàn nếu tín hiệu không tới.
+         */
+        override fun onFirstComposite(session: GeckoSession) {
+            if (tabs.isCurrent(session) && splash != null) handler.postDelayed(::hideSplash, SPLASH_AFTER_COMPOSITE_MS)
         }
 
         override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
@@ -856,7 +947,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         findViewById<View>(R.id.btn_forward).setOnClickListener { currentSession?.goForward() }
         findViewById<View>(R.id.btn_reload).setOnClickListener { currentSession?.reload() }
         findViewById<View>(R.id.btn_home).setOnClickListener {
-            currentSession?.loadUri(homeUrl())
+            if (isHome(currentUrl)) refreshHome() else currentSession?.loadUri(homeUrl())
             enterPageMode()
         }
         findViewById<View>(R.id.btn_voice).setOnClickListener { startVoiceSearch() }
@@ -1078,7 +1169,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             showToast("Đã xóa khỏi bookmark")
         } else {
             bookmarks.add(url, currentTab?.title)
-            showToast("★ Đã thêm vào bookmark — hiện trên Trang chủ")
+            showToast("★ Đã lưu — hiện ở hàng “Phim đã lưu” trên Trang chủ")
         }
         updateBookmarkButton()
     }
@@ -1121,7 +1212,9 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
                     panel.confirm("Xóa lịch sử?", "Toàn bộ ${all.size} trang đã xem sẽ bị xóa.", "Xóa", R.drawable.ic_clean) {
                         history.clear()
                         playback.clear()
+                        pageMeta.clear()
                         showToast("Đã xóa lịch sử")
+                        refreshHome()
                     }
                 })),
                 PanelSection("Gần đây", all.take(100).map { link ->
@@ -1280,6 +1373,8 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         )
         history.clear()
         playback.clear()
+        pageMeta.clear()
+        refreshHome()
     }
 
     // ───────────────────────────── Xem tiếp đúng chỗ ─────────────────────────────
@@ -1290,10 +1385,41 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         if (page == null && flush) return
         val url = page ?: currentUrl
         if (!LinkStore.isRecordable(url)) return
-        playback.record(url!!, positionSec, durationSec, flush)
+        recordPlayback(url!!, positionSec, durationSec, flush)
         videoPage = PlaybackCodec.key(url)
         if (!flush) lastPlayingMs = SystemClock.uptimeMillis() // báo định kỳ chỉ khi video đang chạy
         updateNextCard(url, positionSec, durationSec, ended)
+    }
+
+    /** Ghi vị trí đang xem; xem hết một tập → nhớ tập kế để trang chủ mời xem tiếp. */
+    private fun recordPlayback(url: String, positionSec: Double, durationSec: Double, flush: Boolean) {
+        playback.record(url, positionSec, durationSec, flush)
+        if (!PlaybackCodec.isTrackable(durationSec) || !PlaybackCodec.isFinished(positionSec, durationSec)) return
+        val key = PlaybackCodec.key(url)
+        val now = System.currentTimeMillis()
+        pageMeta.update(url) { old ->
+            old.copy(
+                finishedMs = if (old.finishedMs > 0) old.finishedMs else now,
+                nextUrl = nextEpisodeHrefs[key] ?: old.nextUrl,
+                nextLabel = nextEpisodes[key] ?: old.nextLabel,
+            )
+        }
+    }
+
+    /** Extension tvnav báo ảnh bìa, tiêu đề, số tập của trang → trang chủ hiện thẻ có ảnh. */
+    private fun onPageMeta(page: String?, image: String?, title: String?, episode: Int) {
+        val url = page ?: return
+        if (!LinkStore.isRecordable(url)) return
+        val cleanTitle = title?.trim().orEmpty().take(200)
+        if (LinkStore.isErrorTitle(cleanTitle)) return
+        val usable = PageMetaCodec.usableImage(image)
+        pageMeta.update(url) { old ->
+            old.copy(
+                image = usable.ifEmpty { old.image },
+                title = cleanTitle.ifEmpty { old.title },
+                episode = if (episode in 1..9999) episode else old.episode,
+            )
+        }
     }
 
     /** Video vừa bắt đầu phát: tua tới chỗ lần trước nếu cùng video và chưa xem hết. */
@@ -1460,7 +1586,8 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
                 if (force) {
                     showToast("Chưa thấy luồng video của trang · cho phim chạy vài giây rồi thử lại")
                 } else if (attempt < (if (awaitingSmoothNext()) SMOOTH_NEXT_RETRIES else SMOOTH_RETRIES) && isAnyFullscreen()) {
-                    handler.postDelayed({ maybeOpenSmoothPlayer(false, attempt + 1) }, SMOOTH_RETRY_MS)
+                    // Hỏi dồn lúc đầu (trình phát thường có luồng sau vài trăm ms), thưa dần về sau.
+                    handler.postDelayed({ maybeOpenSmoothPlayer(false, attempt + 1) }, if (attempt < SMOOTH_FAST_RETRIES) SMOOTH_FAST_RETRY_MS else SMOOTH_RETRY_MS)
                 } else {
                     hideSmoothTransition()
                 }
@@ -1474,11 +1601,19 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             smoothPage = page
             smoothAwaitNextUntilMs = 0
             val key = PlaybackCodec.key(page)
+            val host = Uri.parse(page).host.orEmpty()
+            // Video web chưa kịp tua về chỗ lần trước (vừa mở từ "Xem tiếp") → trình phát mượt tự bắt đầu ở đó.
+            val startSec = PlaybackCodec.resumePosition(playback.get(page), stream.durationSec, stream.positionSec, playback.siteResumes(host))
+                ?: stream.positionSec
+            val clean = TitleCleaner.clean(currentTab?.title, host)
+            val episode = pageMeta.get(page)?.episode?.takeIf { it > 0 } ?: clean.episode
             @Suppress("DEPRECATION")
             startActivityForResult(
                 SmoothPlayerActivity.intent(
-                    this, stream, currentTab?.title?.takeIf { it.isNotBlank() } ?: Uri.parse(page).host,
-                    GeckoSession.getDefaultUserAgent(), nextEpisodes[key], settings.autoNextEpisode,
+                    this, stream.copy(positionSec = startSec),
+                    title = clean.name.ifBlank { host },
+                    subtitle = listOfNotNull(episode?.let { "Tập $it" }, host.removePrefix("www.").takeIf { it.isNotBlank() }).joinToString(" · "),
+                    userAgent = GeckoSession.getDefaultUserAgent(), nextLabel = nextEpisodes[key], autoNext = settings.autoNextEpisode,
                 ),
                 REQ_SMOOTH,
             )
@@ -1489,7 +1624,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
     /** Vị trí xem từ trình phát mượt (mỗi ~10 giây, khi dừng / thoát) → "Xem tiếp đúng chỗ". */
     override fun onSmoothPosition(positionSec: Double, durationSec: Double, flush: Boolean) {
         val page = smoothPage ?: return
-        if (durationSec > 0 && LinkStore.isRecordable(page)) playback.record(page, positionSec, durationSec, flush)
+        if (durationSec > 0 && LinkStore.isRecordable(page)) recordPlayback(page, positionSec, durationSec, flush)
     }
 
     /** Trình phát mượt đã chạy ổn: máy ít RAM → giải phóng trang web phía sau (nạp lại khi quay về). */
@@ -1518,9 +1653,13 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             if (suspended) tabs.resumeCurrent()
             return
         }
-        if (dur > 0 && LinkStore.isRecordable(page)) playback.record(page, pos, dur, true)
+        if (dur > 0 && LinkStore.isRecordable(page)) recordPlayback(page, pos, dur, true)
         val delta = SmoothResult.seekDelta(smoothWebSec, pos)
         val now = SystemClock.uptimeMillis()
+        // Đã ẩn thẻ "Tập tiếp theo" ngay trong trình phát mượt → trang phía sau không đếm ngược chuyển tập nữa.
+        if (data?.getBooleanExtra(SmoothPlayerActivity.EXTRA_NEXT_DISMISSED, false) == true) {
+            nextCardDismissedFor = PlaybackCodec.key(page)
+        }
         when (code) {
             SmoothResult.NEXT -> openNextFromSmooth(page, suspended)
             SmoothResult.ENDED -> {
@@ -1529,8 +1668,11 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             }
             SmoothResult.USE_WEB, SmoothResult.ERROR -> {
                 if (code == SmoothResult.ERROR) {
-                    settings.smoothFailedHosts = settings.smoothFailedHosts + Uri.parse(page).host.orEmpty()
-                    showToast("Trình phát mượt không phát được trang này · dùng trình phát của trang")
+                    // Chỉ thôi dùng trình phát mượt cho trang này khi nó chưa phát được khung hình nào; đang xem mà
+                    // rớt mạng thì lần sau vẫn thử lại.
+                    val started = data?.getBooleanExtra(SmoothPlayerActivity.EXTRA_STARTED, false) == true
+                    if (!started) settings.smoothFailedHosts = settings.smoothFailedHosts + Uri.parse(page).host.orEmpty()
+                    showToast(if (started) "Mất kết nối tới luồng video · chuyển sang trình phát của trang" else "Trình phát mượt không phát được trang này · dùng trình phát của trang")
                 }
                 if (suspended) { // trang đã được giải phóng → nạp lại, tự phát toàn màn hình, tua về chỗ vừa xem
                     smoothSuppressUntilMs = now + SMOOTH_SUPPRESS_MS
@@ -1542,11 +1684,15 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
                 }
             }
             else -> { // Back: về trang, dừng ở chỗ vừa xem
+                // Thoát khi phim đã hết (đã từ chối tập kế ngay trong trình phát): trang không tự chuyển tập nữa,
+                // và không tua video web tới cuối (tua tới cuối = trang tưởng vừa xem hết → đếm ngược sang tập sau).
+                val atEnd = dur > 0 && pos >= dur - 1.5
+                if (atEnd) nextCardDismissedFor = PlaybackCodec.key(page)
                 if (suspended) {
-                    forceResumeUntilMs = now + BACK_RESUME_WINDOW_MS // bấm phát lại → tua tới chỗ vừa xem
+                    if (!atEnd) forceResumeUntilMs = now + BACK_RESUME_WINDOW_MS // bấm phát lại → tua tới chỗ vừa xem
                     tabs.resumeCurrent()
                 } else {
-                    TvNavBridge.video("seekBy", delta) {}
+                    if (!atEnd) TvNavBridge.video("seekBy", delta) {}
                     exitAnyFullscreen()
                 }
             }
@@ -1580,7 +1726,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
     private fun awaitingSmoothNext() = SystemClock.uptimeMillis() < smoothAwaitNextUntilMs
 
     /** Màn hình đen "Đang mở tập…" che trang trong lúc chuyển tập giữa hai lần trình phát mượt. */
-    private fun showSmoothTransition(text: String) {
+    private fun showSmoothTransition(text: String, timeoutMs: Long = SMOOTH_NEXT_WINDOW_MS) {
         val root = findViewById<ViewGroup>(R.id.root)
         val view = smoothTransition ?: TextView(this).apply {
             setBackgroundColor(0xFF000000.toInt())
@@ -1595,13 +1741,14 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         view.text = text
         view.visibility = View.VISIBLE
         handler.removeCallbacks(transitionTimeout)
-        handler.postDelayed(transitionTimeout, SMOOTH_NEXT_WINDOW_MS)
+        handler.postDelayed(transitionTimeout, timeoutMs)
     }
 
     private val transitionTimeout = Runnable { hideSmoothTransition() }
 
     private fun hideSmoothTransition() {
         handler.removeCallbacks(transitionTimeout)
+        homePlayPending = false
         smoothTransition?.visibility = View.GONE
     }
 
@@ -1789,14 +1936,20 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             if (file == null) {
                 showToast("Tải bản cập nhật thất bại: $error")
             } else {
-                try {
-                    ApkInstaller.install(this, file)
-                } catch (e: Exception) {
-                    showToast("Không cài được: ${e.message}")
+                // Chép ~90MB vào phiên cài đặt mất vài giây → làm ở luồng nền, kẻo app đứng hình (ANR).
+                showToast("Đang chuẩn bị cài đặt…")
+                background.execute {
+                    try {
+                        ApkInstaller.install(applicationContext, file)
+                    } catch (e: Exception) {
+                        handler.post { showToast("Không cài được: ${e.message}") }
+                    }
                 }
             }
         }
     }
+
+    private val background by lazy { Executors.newSingleThreadExecutor() }
 
     // ───────────────────────────── Chẩn đoán ─────────────────────────────
 
@@ -1836,7 +1989,8 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
     }
 
     private fun applyNavMode(forceCursor: Boolean = false) {
-        val useCursor = forceCursor || settings.navMode == NavMode.CURSOR
+        // Trang chủ của app tự điều hướng bằng phím mũi tên (như ứng dụng TV) dù đang chọn chế độ con trỏ.
+        val useCursor = forceCursor || (settings.navMode == NavMode.CURSOR && !isHome(currentUrl))
         cursorView.visibility = if (useCursor) View.VISIBLE else View.GONE
         if (useCursor) cursor.poke()
     }
@@ -1970,6 +2124,18 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             return super.dispatchKeyEvent(event)
         }
 
+        // Màn hình chờ "Đang mở…" (mở phim từ trang chủ): Back = thôi tự phát; phím nào cũng trả lại màn hình.
+        if (homePlayPending && smoothTransition?.visibility == View.VISIBLE) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount == 0) homePlayKeyDown = true
+            } else if (homePlayKeyDown) { // lần nhả phím OK vừa mở phim không tính: phải bấm xuống khi màn chờ đã hiện
+                homePlayKeyDown = false
+                if (code == KeyEvent.KEYCODE_BACK) cancelHomePlay()
+                hideSmoothTransition()
+            }
+            return true
+        }
+
         // Thẻ "Tập tiếp theo": OK = xem ngay, Back = ẩn; phím khác vẫn điều khiển video như thường.
         if (nextCardPage != null) {
             when (code) {
@@ -2037,7 +2203,14 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         if (isCursorMode()) {
             if (cursor.handleKey(event)) return true
         } else if (code in CursorController.DIRECTION_KEYS) {
-            if (event.action == KeyEvent.ACTION_DOWN) moveSpatialFocus(code)
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                // Giữ phím: remote lặp ~20 lần/giây, nhiều hơn mức trang kịp vẽ → mỗi ~110 ms mới chuyển một khối.
+                val now = SystemClock.uptimeMillis()
+                if (event.repeatCount == 0 || now - lastSpatialMoveMs >= SPATIAL_REPEAT_MS) {
+                    lastSpatialMoveMs = now
+                    moveSpatialFocus(code)
+                }
+            }
             return true
         }
 
@@ -2120,7 +2293,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         cursor.poke()
     }
 
-    /** Back: thoát toàn màn hình → lùi trang → nhấn 2 lần để thoát. Giữ Back: mở thanh địa chỉ. */
+    /** Back: thoát toàn màn hình → lùi trang → về trang chủ → nhấn 2 lần để thoát. Giữ Back: mở thanh địa chỉ. */
     private fun handleBackKey(event: KeyEvent) {
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
@@ -2137,8 +2310,12 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
                 val tab = currentTab
                 when {
                     isAnyFullscreen() -> exitAnyFullscreen()
-                    tab?.canGoBack == true -> currentSession?.goBack()
+                    // Trang chủ là gốc của app: Back không quay lại trang web trước đó mà hỏi thoát.
+                    tab?.canGoBack == true && !isHome(tab.url) -> currentSession?.goBack()
                     tab != null && tabs.tabs.size > 1 -> tabs.close(tab) // tab mở từ menu: Back ở trang đầu = đóng tab
+                    // Trang web không còn gì để lùi (vd. trang phim vừa được nạp lại sau khi xem bằng trình phát mượt,
+                    // hoặc app mở lại đúng trang đang xem dở): về trang chủ — gốc của app — chứ không hỏi thoát.
+                    tab != null && !isHome(tab.url) -> currentSession?.loadUri(homeUrl())
                     now - lastBackPressMs < EXIT_CONFIRM_WINDOW_MS -> finish()
                     else -> {
                         lastBackPressMs = now
@@ -2238,30 +2415,53 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
 
     // ───────────────────────────── Tiện ích ─────────────────────────────
 
-    /** Trang chủ nhận bookmark + công cụ tìm kiếm qua phần #hash (trang tĩnh trong APK). */
+    /**
+     * Trang chủ (trang tĩnh trong APK) nhận dữ liệu qua phần #hash: base64url của JSON — "Xem tiếp", "Phim đã lưu",
+     * "Vừa mở", "Trang phim" (xem [HomeFeed]).
+     */
     private fun homeUrl(): String {
-        val marks = JSONArray()
-        bookmarks.all().take(HOME_BOOKMARKS).forEach { marks.put(JSONObject().put("u", it.url).put("t", it.title)) }
-        // "Xem gần đây": các trang vừa xem (mới nhất trước) để bấm xem tiếp.
-        val recent = JSONArray()
-        history.all()
-            .filter { it.title.isNotBlank() && it.title != it.url && !LinkStore.isErrorTitle(it.title) } // chưa có tiêu đề / trang lỗi
-            .distinctBy { it.title } // trang phim + trang tập thường trùng tiêu đề
-            .take(HOME_RECENT)
-            .forEach { link ->
-                val item = JSONObject().put("u", link.url).put("t", link.title)
-                // Đang xem dở video trên trang này → thanh tiến độ + "Còn 23:10".
-                playback.get(link.url)?.let { p ->
-                    item.put("p", p.fraction).put("w", "Còn " + PlaybackCodec.formatTime(p.durationSec - p.positionSec))
-                }
-                recent.put(item)
-            }
-        val data = JSONObject()
-            .put("s", settings.searchEngine.template)
+        val feed = HomeFeed.build(history.all(), bookmarks.all(), playback.snapshot(), pageMeta.all())
+        val data = HomeFeed.toJson(feed)
+            .put("ts", System.currentTimeMillis())
             .put("n", settings.searchEngine.label)
-            .put("b", marks)
-            .put("r", recent)
-        return HOME_URL + "#" + enc(data.toString())
+            .put("ver", BuildConfig.VERSION_NAME)
+        val flags = Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        return HOME_URL + "#" + Base64.encodeToString(data.toString().toByteArray(Charsets.UTF_8), flags)
+    }
+
+    private fun isHome(url: String?) = url?.startsWith(HOME_URL) == true
+
+    /** Gửi dữ liệu mới cho trang chủ đang mở: chỉ đổi #hash (trang không tải lại), không thêm mục vào lịch sử lùi. */
+    private fun refreshHome() {
+        val session = currentSession ?: return
+        if (!isHome(currentUrl)) return
+        session.load(GeckoSession.Loader().uri(homeUrl()).flags(GeckoSession.LOAD_FLAGS_REPLACE_HISTORY))
+    }
+
+    /** Bấm "Xem tiếp" trên trang chủ: mở trang phim, tự phát toàn màn hình ở đúng chỗ đang xem. */
+    private var homePlayPending = false
+    private var homePlayKeyDown = false
+
+    private fun playFromHome(url: String, title: String?) {
+        val now = SystemClock.uptimeMillis()
+        val name = title?.takeIf { it.isNotBlank() } ?: seriesOf(url)?.first
+        homePlayPending = true
+        homePlayKeyDown = false
+        resumeAfterKill = true                               // tải xong → tvnav (F12) tự phát + toàn màn hình
+        forceResumeUntilMs = now + HOME_PLAY_WINDOW_MS       // video bắt đầu → tua về chỗ đang xem
+        smoothAwaitNextUntilMs = now + SMOOTH_NEXT_WINDOW_MS // trang còn đang tải: kiên nhẫn chờ luồng
+        smoothReturnedAtMs = 0
+        smoothSuppressUntilMs = 0
+        showSmoothTransition(if (name != null) "▶  Đang mở $name…" else "▶  Đang mở phim…", HOME_PLAY_WINDOW_MS)
+        currentSession?.loadUri(url)
+    }
+
+    private fun cancelHomePlay() {
+        homePlayPending = false
+        resumeAfterKill = null
+        smoothAwaitNextUntilMs = 0
+        forceResumeUntilMs = 0
+        showToast("Đã thôi tự phát · bấm OK trên trình phát để xem")
     }
 
     private fun displayUrl(url: String?): String = when {
@@ -2325,6 +2525,51 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         view.setCompoundDrawablesRelative(d, null, null, null)
     }
 
+    // ───────────────────────────── Màn hình khởi động ─────────────────────────────
+
+    private var splash: View? = null
+
+    /** Che khoảng trống lúc Gecko khởi động (vài giây trên box yếu) bằng logo, mờ dần khi trang đầu tiên hiện. */
+    private fun showSplash() {
+        val root = findViewById<ViewGroup>(R.id.root)
+        val view = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(getColor(R.color.bg))
+            elevation = dp(40f)
+            addView(TextView(context).apply {
+                text = "275"
+                gravity = Gravity.CENTER
+                setTextColor(0xFFFFFFFF.toInt())
+                textSize = 30f
+                typeface = Typeface.DEFAULT_BOLD
+                background = android.graphics.drawable.GradientDrawable(
+                    android.graphics.drawable.GradientDrawable.Orientation.TL_BR, intArrayOf(0xFFFF6A3D.toInt(), getColor(R.color.accent)),
+                ).apply { cornerRadius = dp(22f) }
+            }, LinearLayout.LayoutParams(dp(92f).toInt(), dp(92f).toInt()))
+            addView(TextView(context).apply {
+                text = "Phim275"
+                gravity = Gravity.CENTER
+                setTextColor(getColor(R.color.text))
+                textSize = 26f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(18f).toInt(), 0, 0)
+            })
+        }
+        root.addView(view, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        splash = view
+        handler.postDelayed(::hideSplash, SPLASH_MAX_MS)
+    }
+
+    /** Trang tự báo được khi đã lên hình: trang chủ và trang web thường (qua tvnav). Trang trắng lúc khởi động: chờ tiếp. */
+    private fun reportsPaint(url: String?) = url == null || url == "about:blank" || isHome(url) || url.startsWith("http")
+
+    private fun hideSplash() {
+        val view = splash ?: return
+        splash = null
+        view.animate().alpha(0f).setDuration(260).withEndAction { (view.parent as? ViewGroup)?.removeView(view) }.start()
+    }
+
     // ───────────────────────────── Hướng dẫn lần đầu ─────────────────────────────
 
     private var onboarding: View? = null
@@ -2336,10 +2581,10 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         val view = layoutInflater.inflate(R.layout.view_onboarding, root, false)
         val rows = view.findViewById<LinearLayout>(R.id.onboarding_rows)
         val tips = listOf(
-            Triple(R.drawable.ic_grid, "◀ ▲ ▶ ▼", "Chuyển giữa các khối trên trang (viền đỏ)"),
+            Triple(R.drawable.ic_grid, "◀ ▲ ▶ ▼", "Chọn phim trên trang chủ · chuyển giữa các khối của trang web (viền sáng)"),
             Triple(R.drawable.ic_check, "OK", "Bấm vào khối · trên video: bấm OK 2 lần để xem toàn màn hình"),
             Triple(R.drawable.ic_menu, "Menu / giữ Back", "Thanh địa chỉ, tab, bookmark, cài đặt"),
-            Triple(R.drawable.ic_open, "Giữ OK", "Menu của khối: mở trong tab mới, thêm bookmark…"),
+            Triple(R.drawable.ic_open, "Giữ OK", "Tùy chọn của mục đang chọn: lưu phim, xóa khỏi Xem tiếp, mở tab mới…"),
             Triple(R.drawable.ic_shield, "Tự động", "Chặn quảng cáo, popup và trang bắt tắt trình chặn"),
         )
         tips.forEach { (icon, key, desc) ->
@@ -2389,10 +2634,12 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         const val REPORT_URL = "https://phim275.vercel.app/report"
         private const val REQ_VOICE = 1001
         private const val REQ_SMOOTH = 1002
-        private const val SMOOTH_RETRIES = 4
-        private const val SMOOTH_RETRY_MS = 1_500L
+        private const val SMOOTH_RETRIES = 10
+        private const val SMOOTH_RETRY_MS = 1_000L
+        private const val SMOOTH_FAST_RETRIES = 6
+        private const val SMOOTH_FAST_RETRY_MS = 350L
         private const val SMOOTH_COOLDOWN_MS = 4_000L
-        private const val SMOOTH_NEXT_RETRIES = 20
+        private const val SMOOTH_NEXT_RETRIES = 40
         private const val SMOOTH_NEXT_WINDOW_MS = 45_000L
         private const val SMOOTH_TRANSITION_HIDE_MS = 1_500L
         private const val SMOOTH_SUPPRESS_MS = 120_000L
@@ -2403,8 +2650,11 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         private const val IME_CHECK_MS = 700L
         private const val DOUBLE_PRESS_MS = 450L
         private const val BLOCK_MENU_TIMEOUT_MS = 600L
-        private const val HOME_RECENT = 6
-        private const val HOME_BOOKMARKS = 18
+        private const val HOME_PLAY_WINDOW_MS = 40_000L
+        private const val SPATIAL_REPEAT_MS = 110L
+        private const val SPLASH_MAX_MS = 15_000L
+        private const val SPLASH_AFTER_COMPOSITE_MS = 9_000L
+        private const val LOAD_ERROR_WINDOW_MS = 8_000L
         private const val DIAG_REFRESH_MS = 2000L
         private const val MIN_TAP_MS = 40L
         private const val LONG_PRESS_MENU_MS = 900L

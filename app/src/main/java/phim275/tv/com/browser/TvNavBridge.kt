@@ -38,6 +38,11 @@ object TvNavBridge {
     /** Video vừa bắt đầu phát: (URL trang hoặc null, độ dài, giây lúc bắt đầu) → giây cần tua tới, hoặc null = để yên. */
     var resumeProvider: ((String?, Double, Double) -> Double?)? = null
 
+    /** Thông tin trang cho trang chủ: (URL trang, ảnh bìa og:image, tiêu đề, số tập — 0 = không rõ). */
+    var pageMetaListener: ((String?, String?, String?, Int) -> Unit)? = null
+    /** Trang chính của tab đã thật sự lên hình (vài khung liên tiếp đã vẽ xong). */
+    var paintedListener: (() -> Unit)? = null
+
     private const val TIMEOUT_MS = 3000L
     private var port: WebExtension.Port? = null
     private var nextId = 1
@@ -157,6 +162,17 @@ object TvNavBridge {
                 Log.i(TAG, "Tập tiếp theo: %s (%s)".format(label ?: "không có", page ?: "tab hiện tại"))
                 val href = if (json.isNull("href")) null else json.optString("href").takeIf { it.startsWith("http") }
                 main.post { nextEpisodeListener?.invoke(page, label, href) }
+                return GeckoResult.fromValue(true)
+            }
+            if (json.optString("type") == "painted") {
+                main.post { paintedListener?.invoke() }
+                return GeckoResult.fromValue(true)
+            }
+            if (json.optString("type") == "pageMeta") {
+                val image = json.optString("image").takeIf { it.isNotBlank() }
+                val title = json.optString("title").takeIf { it.isNotBlank() }
+                val episode = json.optInt("ep", 0)
+                main.post { pageMetaListener?.invoke(page, image, title, episode) }
                 return GeckoResult.fromValue(true)
             }
             if (json.optString("type") == "context") {
