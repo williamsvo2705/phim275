@@ -141,6 +141,20 @@ class SmoothPlayerActivity : Activity() {
 
     private var nextLabel: String? = null       // tên tập kế (trang báo) — null = không có
     private var autoNext = true
+    /** Nút chất lượng của trang (mỗi nút một luồng riêng, vd. 1080 / HD / 4K) và nút đang dùng (-1 = không rõ). */
+    private var siteQualities: List<String> = emptyList()
+    private var siteQualityActive = -1
+    private var streamUri: Uri = Uri.EMPTY
+    private var streamIsHls = false
+    private var subtitleConfigs: List<MediaItem.SubtitleConfiguration> = emptyList()
+    /** Đã thử đọc luồng theo cách còn lại (HLS ↔ file video) một lần. */
+    private var formatFlipped = false
+    /** App báo danh sách nút chất lượng của trang (tới sau khi trình phát đã mở) → thêm nút "Chất lượng" vào hàng nút. */
+    private val qualityListener: (List<String>, Int) -> Unit = { labels, active ->
+        siteQualities = labels
+        siteQualityActive = active
+        if (osdShown) renderChips()
+    }
     private var nextDismissed = false           // Back trên thẻ tập kế → không hiện lại, hết phim thì về trang
     private var shownCard = CardKind.NONE
     private var stillAsking = false             // đang hỏi "Bạn vẫn đang xem chứ?"
@@ -203,6 +217,11 @@ class SmoothPlayerActivity : Activity() {
 
         nextLabel = intent.getStringExtra(EXTRA_NEXT_LABEL)
         autoNext = intent.getBooleanExtra(EXTRA_AUTO_NEXT, true)
+        qualitySink = qualityListener
+        pendingQualities?.let { (labels, active) ->
+            pendingQualities = null
+            qualityListener(labels, active)
+        }
         aspect = prefs.aspect
         // Hẹn giờ đã hết trong lúc không xem (đã thoát ra duyệt trang) → coi như chưa đặt.
         if (sleepDeadlineMs > 0 && sleepDeadlineMs <= SystemClock.elapsedRealtime()) sleepDeadlineMs = 0
@@ -223,12 +242,10 @@ class SmoothPlayerActivity : Activity() {
         player = buildPlayer()
         player.setVideoSurfaceView(surface)
         if (sessionSpeed != 1f) player.playbackParameters = PlaybackParameters(sessionSpeed)
-        val item = MediaItem.Builder().setUri(Uri.parse(url))
-            // Playlist nhiều trang không có đuôi .m3u8 (vd. https://embed…/eyJ0…) → báo rõ là HLS.
-            .apply { if (intent.getBooleanExtra(EXTRA_HLS, false)) setMimeType(MimeTypes.APPLICATION_M3U8) }
-            .setSubtitleConfigurations(subtitles.map(::subtitleConfig))
-            .build()
-        player.setMediaItem(item, (intent.getDoubleExtra(EXTRA_START_SEC, 0.0) * 1000).toLong())
+        streamUri = Uri.parse(url)
+        streamIsHls = intent.getBooleanExtra(EXTRA_HLS, false)
+        subtitleConfigs = subtitles.map(::subtitleConfig)
+        player.setMediaItem(mediaItem(), startMs())
         player.prepare()
         // Chưa phát ngay: đủ dữ liệu (STATE_READY) mới phát; video 4K chờ thêm vài giây đệm (xem maybeStartPlayback).
         player.playWhenReady = false
@@ -241,6 +258,14 @@ class SmoothPlayerActivity : Activity() {
         handler.post(heartbeat)
         showOsd()
     }
+
+    private fun startMs() = (intent.getDoubleExtra(EXTRA_START_SEC, 0.0) * 1000).toLong()
+
+    private fun mediaItem(): MediaItem = MediaItem.Builder().setUri(streamUri)
+        // Playlist nhiều trang không có đuôi .m3u8 (vd. https://embed…/eyJ0…) → báo rõ là HLS.
+        .apply { if (streamIsHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
+        .setSubtitleConfigurations(subtitleConfigs)
+        .build()
 
     /** Đủ đệm → phát. Video độ phân giải cao: chờ thêm (tối đa vài giây) để bộ giải mã không bị dồn lúc mới vào. */
     private fun maybeStartPlayback() {
@@ -493,6 +518,19 @@ class SmoothPlayerActivity : Activity() {
             val failed = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.dataSpec?.uri
             Log.w(TAG, "Lỗi phát (${error.errorCodeName}): ${error.cause}${failed?.let { " · ${it.toString().take(160)}" }.orEmpty()}")
             lastErrorMs = SystemClock.uptimeMillis()
+            // Chưa phát được vì sai định dạng: app đoán nhầm loại luồng (địa chỉ không có đuôi .m3u8 / .mp4 mà tiện ích
+            // lại chưa kịp thấy phản hồi của máy chủ) → đọc lại theo cách còn lại một lần rồi mới chịu thua.
+            val wrongFormat = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+            if (!started && !formatFlipped && wrongFormat) {
+                formatFlipped = true
+                streamIsHls = !streamIsHls
+                Log.i(TAG, "Đọc lại luồng như ${if (streamIsHls) "playlist HLS" else "file video"}")
+                player.setMediaItem(mediaItem(), startMs())
+                player.prepare()
+                return
+            }
             val attempt = retries + 1
             val transient = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                 error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
@@ -944,7 +982,7 @@ class SmoothPlayerActivity : Activity() {
         }
         val speed = player.playbackParameters.speed.toDouble()
         list += Chip("speed", if (speed == 1.0) "Tốc độ" else "Tốc độ · ${PlayerOptions.rateLabel(speed)}") { openSpeedMenu() }
-        if (videoTracks().size > 1) list += Chip("quality", "Chất lượng · ${qualitySummary()}") { openQualityMenu() }
+        if (videoTracks().size > 1 || siteQualities.size > 1) list += Chip("quality", "Chất lượng · ${qualitySummary()}") { openQualityMenu() }
         if (textTracks().isNotEmpty()) list += Chip("subs", "Phụ đề · ${short(currentSubtitleLabel() ?: "Tắt")}") { openSubtitleMenu() }
         if (audioGroups().size > 1) list += Chip("audio", "Âm thanh · ${short(currentAudioLabel())}") { openAudioMenu() }
         list += Chip("aspect", "Khung hình · ${aspect.label}") { cycleAspect() }
@@ -1076,12 +1114,29 @@ class SmoothPlayerActivity : Activity() {
         menuLevel?.invoke() ?: hideMenu()
     }
 
+    /** Dòng tiêu đề nhỏ ngăn hai nhóm trong bảng (không nhận focus, ▲▼ nhảy qua). */
+    private fun addHeader(text: String) {
+        menuItems.addView(
+            TextView(this).apply {
+                this.text = text
+                setTextColor(getColor(R.color.text_dim))
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, resources.getDimension(R.dimen.text_caption))
+                setPadding(dp(20f).toInt(), dp(18f).toInt(), dp(16f).toInt(), dp(6f).toInt())
+            },
+        )
+    }
+
     private fun moveMenu(direction: Int) {
         val count = menuItems.childCount
         if (count == 0) return
         val index = menuItems.indexOfChild(menuItems.focusedChild)
-        val next = if (index < 0) 0 else (index + direction).coerceIn(0, count - 1)
-        menuItems.getChildAt(next).requestFocus()
+        if (index < 0) {
+            menuItems.getChildAt(0).requestFocus()
+            return
+        }
+        var next = index + direction
+        while (next in 0 until count && !menuItems.getChildAt(next).isFocusable) next += direction
+        if (next in 0 until count) menuItems.getChildAt(next).requestFocus()
     }
 
     private fun openSpeedMenu() {
@@ -1101,24 +1156,46 @@ class SmoothPlayerActivity : Activity() {
 
     private fun qualitySummary(): String {
         val current = player.videoFormat?.height?.takeIf { it > 0 }?.let { "${it}p" }
+        // Trang có nút chất lượng riêng: tên nút đang dùng ("4K"); không rõ nút nào thì độ phân giải thật đang phát.
+        if (siteQualities.size > 1) return siteQualities.getOrNull(siteQualityActive) ?: current ?: "Chọn"
         return if (videoAuto()) "Tự động" + (current?.let { " ($it)" } ?: "") else current ?: "—"
     }
 
     private fun openQualityMenu() {
-        beginMenu("Chất lượng", "Tự động: đổi theo tốc độ mạng")
-        val auto = videoAuto()
-        addRow("Tự động", if (auto) CHECK else null, focus = auto) {
-            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                .clearOverridesOfType(C.TRACK_TYPE_VIDEO).build()
-            hideMenu("Chất lượng: tự động")
+        val tracks = videoTracks().sortedByDescending { it.second.height }
+        val bySite = siteQualities.size > 1
+        if (bySite) {
+            // Các nút chất lượng của chính trang (thường nằm dưới trình phát, phải kéo xuống mới bấm được): chọn ở đây,
+            // trang đổi nguồn rồi phim mở lại đúng chỗ đang xem.
+            beginMenu("Chất lượng", "Các mức của trang · app nhớ mức bạn chọn cho những tập sau")
+            val height = player.videoFormat?.height?.takeIf { it > 0 }
+            siteQualities.forEachIndexed { index, label ->
+                val chosen = index == siteQualityActive
+                // Mức đang xem: kèm độ phân giải thật khi tên nút không nói rõ ("HD ✓ 720p").
+                val real = height?.takeIf { chosen && it.toString() !in label }?.let { "  ${it}p" }.orEmpty()
+                addRow(label, if (chosen) CHECK + real else null, focus = chosen) {
+                    if (chosen) hideMenu() else finishWith(SmoothResult.QUALITY, quality = label)
+                }
+            }
+            if (tracks.size > 1) addHeader("Độ phân giải trong mức đang xem")
+        } else {
+            beginMenu("Chất lượng", "Tự động: đổi theo tốc độ mạng")
         }
-        val playing = player.videoFormat
-        videoTracks().sortedByDescending { it.second.height }.forEach { (override, format) ->
-            val chosen = !auto && playing != null && playing.height == format.height
-            addRow(qualityLabel(format), if (chosen) CHECK else null, focus = chosen) {
+        if (tracks.size > 1) {
+            val auto = videoAuto()
+            addRow("Tự động", if (auto) CHECK else null, focus = auto && !bySite) {
                 player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                    .setOverrideForType(override).build()
-                hideMenu("Chất lượng: ${qualityLabel(format)}")
+                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO).build()
+                hideMenu("Chất lượng: tự động")
+            }
+            val playing = player.videoFormat
+            tracks.forEach { (override, format) ->
+                val chosen = !auto && playing != null && playing.height == format.height
+                addRow(qualityLabel(format), if (chosen) CHECK else null, focus = chosen && !bySite) {
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setOverrideForType(override).build()
+                    hideMenu("Chất lượng: ${qualityLabel(format)}")
+                }
             }
         }
         showMenu()
@@ -1568,7 +1645,7 @@ class SmoothPlayerActivity : Activity() {
 
     // ───────────────────────────── Kết thúc ─────────────────────────────
 
-    private fun finishWith(code: Int, error: String? = null, auto: Boolean = false) {
+    private fun finishWith(code: Int, error: String? = null, auto: Boolean = false, quality: String? = null) {
         if (finishing) return
         finishing = true
         if (!auto) idleAutoAdvances = 0
@@ -1580,7 +1657,7 @@ class SmoothPlayerActivity : Activity() {
             RESULT_OK,
             Intent().putExtra(EXTRA_RESULT, code).putExtra(EXTRA_POSITION_SEC, pos)
                 .putExtra(EXTRA_DURATION_SEC, dur).putExtra(EXTRA_ERROR, error).putExtra(EXTRA_STARTED, started)
-                .putExtra(EXTRA_NEXT_DISMISSED, nextDismissed),
+                .putExtra(EXTRA_NEXT_DISMISSED, nextDismissed).putExtra(EXTRA_QUALITY, quality),
         )
         // Trả bộ giải mã và bộ đệm ngay (không đợi onDestroy): trang web phía sau / tập kế cần chúng liền.
         releasePlayer()
@@ -1609,6 +1686,8 @@ class SmoothPlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // Tập kế có thể đã mở trình phát mới trước khi activity này hủy xong → chỉ gỡ đường nhận của chính mình.
+        if (qualitySink === qualityListener) qualitySink = null
         handler.removeCallbacksAndMessages(null)
         releasePlayer()
         super.onDestroy()
@@ -1633,6 +1712,8 @@ class SmoothPlayerActivity : Activity() {
         const val EXTRA_STARTED = "phim275.smooth.started"
         /** Người xem đã ẩn thẻ "Tập tiếp theo" (Back) → về trang cũng không tự chuyển tập. */
         const val EXTRA_NEXT_DISMISSED = "phim275.smooth.nextDismissed"
+        /** Nút chất lượng của trang người xem vừa chọn (kết quả [SmoothResult.QUALITY]). */
+        const val EXTRA_QUALITY = "phim275.smooth.quality"
 
         private const val DEFAULT_UA = "Mozilla/5.0 (Android 14; Mobile; rv:159.0) Gecko/159.0 Firefox/159.0"
         private const val NETWORK_TIMEOUT_MS = 15_000
@@ -1700,6 +1781,17 @@ class SmoothPlayerActivity : Activity() {
             return copies
         }
 
+        // Nút chất lượng của trang: app hỏi trang song song với việc mở trình phát (quét trang mất vài chục ms trên máy
+        // yếu — không để việc đó làm chậm lúc mở), câu trả lời tới trước hay sau onCreate đều nhận được.
+        private var qualitySink: ((List<String>, Int) -> Unit)? = null
+        private var pendingQualities: Pair<List<String>, Int>? = null
+
+        /** [labels] = nhãn các nút chất lượng của trang theo thứ tự trên trang, [active] = nút đang dùng (-1 = không rõ). */
+        fun offerQualities(labels: List<String>, active: Int) {
+            val sink = qualitySink
+            if (sink != null) sink(labels, active) else pendingQualities = labels to active
+        }
+
         /** [title] = tên phim đã làm gọn, [subtitle] = dòng phụ ("Tập 5 · cobephim.my"). */
         fun intent(
             context: Context, stream: SmoothStream, title: String?, subtitle: String?, userAgent: String?,
@@ -1709,6 +1801,7 @@ class SmoothPlayerActivity : Activity() {
                 pendingPlaylists = stream.playlists
                 pendingSubtitles = stream.subtitles
                 pendingCookies = stream.cookies
+                pendingQualities = null // của lần mở trước
             }
                 .setData(Uri.parse(stream.url))
                 .putExtra(EXTRA_HLS, stream.isHls)

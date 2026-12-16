@@ -6,9 +6,11 @@
 //   mediaResume      : video vừa phát → hỏi app vị trí cần tua tới (trả về giây, 0 = từ đầu)
 //   nextEp           : trang xem phim có tập kế tiếp (tên tập, null = không có) → app hiện thẻ "Tập tiếp theo"
 //   pageMeta         : ảnh bìa, tên phim, số tập của trang → app dựng trang chủ có ảnh
+//   qualityPref      : người xem vừa chọn một nút chất lượng của trang → nhớ theo tên miền (xử lý tại đây, không gửi app)
 // Chiều ngược lại (app → trang) qua port native: { id, type: 'video', cmd: 'info' | 'rate' | 'level', value }
 //   → chuyển tới mọi frame của tab đang xem; frame có video chính trả lời trạng thái trình phát.
 //   { id, type: 'stream' } → luồng (playlist HLS / file video) của video chính để app phát bằng trình phát mượt.
+//   { id, type: 'qualityPref', host, label } → nhớ chất lượng người xem chọn trong trình phát mượt.
 // GPLv3 — https://github.com/williamsvo2705/phim275
 'use strict';
 
@@ -23,6 +25,37 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 });
 
 let port = null;
+
+// ── Chất lượng đã chọn theo trang ───────────────────────────────────────────
+// Trang có nút chất lượng riêng, mỗi nút một luồng (vd. YanHH3D: 1080 / HD / 4K nằm dưới trình phát): nhớ nút người
+// xem chọn theo tên miền; content script đọc lại khi mở tập khác và bấm sẵn nút đó. Ghi tại một nơi duy nhất (ở đây)
+// vì lúc app đổi chất lượng từ trình phát mượt, trang phía sau có thể đã được giải phóng — không còn content script.
+const MAX_QUALITY_PREFS = 60;
+let qualityPref = {};
+const qualityPrefLoaded = browser.storage.local.get('qualityPref').then(
+    r => { if ( r && r.qualityPref instanceof Object ) { qualityPref = r.qualityPref; } },
+    ( ) => {},
+);
+
+async function setQualityPref(host, label) {
+    if ( typeof host !== 'string' || host === '' || typeof label !== 'string' || label === '' || label.length > 30 ) { return false; }
+    await qualityPrefLoaded;
+    delete qualityPref[host]; // đưa về cuối: tên miền dùng gần nhất được giữ lâu nhất
+    qualityPref[host] = label;
+    const hosts = Object.keys(qualityPref);
+    for ( const old of hosts.slice(0, Math.max(0, hosts.length - MAX_QUALITY_PREFS)) ) { delete qualityPref[old]; }
+    await browser.storage.local.set({ qualityPref }).catch(( ) => {});
+    return true;
+}
+
+browser.runtime.onMessage.addListener((msg, sender) => {
+    if ( msg instanceof Object === false || msg.type !== 'qualityPref' ) { return; }
+    // Chỉ trang chính của tab được đặt, và chỉ cho tên miền của chính nó.
+    if ( !sender || !sender.tab || sender.frameId !== 0 ) { return; }
+    let host = '';
+    try { host = new URL(sender.tab.url).hostname; } catch { }
+    return setQualityPref(host, msg.label);
+});
 
 // ── Luồng video cho trình phát mượt của app ─────────────────────────────────
 // Ghi lại playlist HLS / file video mà trang tải, kèm Referer / Origin / User-Agent trang đã gửi, theo tab và frame.
@@ -99,6 +132,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 });
 const HLS_TYPE = /mpegurl/i;
 const HLS_URL = /\.m3u8(?:[?#]|$)/i;
+// Chỉ có địa chỉ (không thấy phản hồi của máy chủ): ".m3u8" đứng giữa đường dẫn cũng là playlist (vd. …/abc.m3u8/stream).
+const HLS_HINT = /\.m3u8(?:[/?#]|$)/i;
 const noHash = u => typeof u === 'string' ? u.split('#')[0] : '';
 
 function header(list, name) {
@@ -223,7 +258,7 @@ function pickStream(tabId, video) {
     if ( /^https?:/.test(src) ) { // trình phát báo URL nhưng không thấy yêu cầu (vd. tải trước khi extension chạy)
         let origin = '';
         try { origin = new URL(frame).origin; } catch { }
-        return { url: src, kind: HLS_URL.test(src) ? 'hls' : 'file', frame, referer: origin ? origin + '/' : '', origin, ua: '', at: 0 };
+        return { url: src, kind: HLS_HINT.test(src) ? 'hls' : 'file', frame, referer: origin ? origin + '/' : '', origin, ua: '', at: 0 };
     }
     return null;
 }
@@ -245,6 +280,9 @@ async function handlePortMessage(msg) {
             cookies: Object.fromEntries(frameCookies.get(found.frame) || []),
         });
         return { ok: true, info: { stream, video: video instanceof Object ? video : null } };
+    }
+    if ( msg.type === 'qualityPref' ) {
+        return { ok: await setQualityPref(msg.host, msg.label), info: {} };
     }
     if ( msg.type !== 'video' ) { return { error: 'unknown' }; }
     const tabs = await browser.tabs.query({ active: true });

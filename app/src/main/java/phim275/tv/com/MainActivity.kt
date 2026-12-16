@@ -1435,7 +1435,10 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             if (saved != null && saved.positionSec >= PlaybackCodec.MIN_RESUME_SEC && startSec < saved.positionSec - 5 &&
                 !PlaybackCodec.isFinished(saved.positionSec, durationSec)
             ) {
-                showToast("▶ Xem tiếp từ ${PlaybackCodec.formatTime(saved.positionSec)} trên nguồn mới")
+                // Đang che màn hình chờ trình phát mượt mở lại: nó tự báo vị trí, khỏi hiện chữ đè lên.
+                if (smoothTransition?.visibility != View.VISIBLE) {
+                    showToast("▶ Xem tiếp từ ${PlaybackCodec.formatTime(saved.positionSec)} trên nguồn mới")
+                }
                 return saved.positionSec
             }
         }
@@ -1495,21 +1498,25 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             panel.hide()
             maybeOpenSmoothPlayer(force = true)
         }
-        if (videoSources.isNotEmpty()) {
+        // Nút chất lượng của chính trang (mỗi nút một luồng riêng, thường nằm dưới trình phát — phải kéo trang xuống mới
+        // bấm được): chọn ngay ở đây, app bấm hộ và nhớ mức đó cho các tập sau.
+        val siteQualities = PlayerOptions.qualitySources(videoSources)
+        if (siteQualities.isNotEmpty()) {
+            items += PanelItem("Chất lượng", R.drawable.ic_tune, value = PlayerOptions.sourcesSummary(siteQualities)) {
+                panel.choose(
+                    "Chất lượng", "Các mức của trang · app nhớ mức bạn chọn cho những tập sau",
+                    siteQualities.indices.toList(), { siteQualities.indexOfFirst { it.active } }, { siteQualities[it].label },
+                ) { index -> pickVideoSource(siteQualities[index]) }
+            }
+        }
+        val otherSources = PlayerOptions.otherSources(videoSources)
+        if (otherSources.isNotEmpty()) {
             // Server / bản dịch của trang: đổi xong trình phát dựng lại → đóng bảng để xem.
-            items += PanelItem("Nguồn phát / bản dịch", R.drawable.ic_open, value = PlayerOptions.sourcesSummary(videoSources)) {
-                val sources = videoSources
+            items += PanelItem("Nguồn phát / bản dịch", R.drawable.ic_open, value = PlayerOptions.sourcesSummary(otherSources)) {
                 panel.choose(
                     "Nguồn phát / bản dịch", "Đổi server khi phim giật, tải chậm",
-                    sources.indices.toList(), { sources.indexOfFirst { it.active } }, { sources[it].label },
-                ) { index ->
-                    forceResumeUntilMs = SystemClock.uptimeMillis() + FORCE_RESUME_WINDOW_MS
-                    TvNavBridge.video("source", index) { json ->
-                        PlayerOptions.parseSources(json).takeIf { it.isNotEmpty() }?.let { videoSources = it }
-                    }
-                    panel.hide()
-                    showToast("Đang chuyển sang ${sources[index].label}…")
-                }
+                    otherSources.indices.toList(), { otherSources.indexOfFirst { it.active } }, { otherSources[it].label },
+                ) { index -> pickVideoSource(otherSources[index]) }
             }
         }
         val info = videoInfo ?: return items
@@ -1521,19 +1528,30 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
                 ) { rate -> applyVideoOption("rate", rate) }
             },
         )
-        items += if (info.canChooseLevel) {
-            PanelItem("Chất lượng", R.drawable.ic_tune, value = info.qualitySummary) {
+        val levelTitle = if (siteQualities.isEmpty()) "Chất lượng" else "Độ phân giải trong mức đang xem"
+        if (info.canChooseLevel) {
+            items += PanelItem(levelTitle, R.drawable.ic_tune, value = info.qualitySummary) {
                 val levels = videoInfo?.levels ?: info.levels
-                panel.choose("Chất lượng", null, PlayerOptions.displayOrder(levels), { videoInfo?.level ?: -1 }, { levels[it] }) { index ->
+                panel.choose(levelTitle, null, PlayerOptions.displayOrder(levels), { videoInfo?.level ?: -1 }, { levels[it] }) { index ->
                     applyVideoOption("level", index)
                 }
             }
-        } else {
+        } else if (siteQualities.isEmpty()) {
             // Luồng chỉ có một độ phân giải, hoặc trình phát không công khai danh sách chất lượng.
             val note = if (info.levels.size == 1) "chỉ có 1 mức" else "trang không cho chọn"
-            PanelItem("Chất lượng", R.drawable.ic_tune, value = "${info.qualitySummary} · $note", keepOpen = true) {}
+            items += PanelItem("Chất lượng", R.drawable.ic_tune, value = "${info.qualitySummary} · $note", keepOpen = true) {}
         }
         return items
+    }
+
+    /** Chọn một nút nguồn / bản dịch / chất lượng của trang: tvnav bấm nút đó, trình phát dựng lại rồi tự phát tiếp. */
+    private fun pickVideoSource(source: VideoSource) {
+        forceResumeUntilMs = SystemClock.uptimeMillis() + FORCE_RESUME_WINDOW_MS
+        TvNavBridge.video("source", PlayerOptions.pick(source)) { json ->
+            PlayerOptions.parseSources(json).takeIf { it.isNotEmpty() }?.let { videoSources = it }
+        }
+        panel.hide()
+        showToast(if (source.quality) "Đang chuyển sang ${source.label}… · app sẽ nhớ mức này" else "Đang chuyển sang ${source.label}…")
     }
 
     private fun applyVideoOption(cmd: String, value: Any) {
@@ -1561,12 +1579,23 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
     /** Đang chuyển sang tập kế từ trình phát mượt: thử bắt luồng lâu hơn (trang tập mới còn đang tải). */
     private var smoothAwaitNextUntilMs = 0L
     private var pendingNextAfterLoad = false
-    private var smoothTransition: TextView? = null
+    private var smoothTransition: View? = null
+    private var smoothTransitionText: TextView? = null
+    private var smoothTransitionHint: TextView? = null
 
     /** Vị trí video web lúc chuyển sang trình phát mượt (web dừng ở đó) — để tua web cho khớp khi quay lại. */
     private var smoothWebSec = 0.0
     private var smoothPage: String? = null
     private var smoothReturnedAtMs = 0L
+
+    /** Đang đổi nút chất lượng của trang từ trình phát mượt: lần mở kế trên cùng trang bắt đầu ở đúng chỗ đang xem. */
+    private class QualitySwitch(val key: String, val label: String, val positionSec: Double, val untilMs: Long) {
+        /** Màn hình chờ còn hiện (chưa bấm Back thôi chờ). */
+        var waiting = true
+    }
+    private var qualitySwitch: QualitySwitch? = null
+    /** Trình phát mượt đang mở là lần mở lại sau khi đổi sang mức này (lỗi ngay lúc đó không tính cho cả trang). */
+    private var smoothSwitchedTo: String? = null
 
     /**
      * Vào toàn màn hình: nếu bật trình phát mượt và trang có luồng phát được → chuyển video sang ExoPlayer
@@ -1602,8 +1631,17 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
             smoothAwaitNextUntilMs = 0
             val key = PlaybackCodec.key(page)
             val host = Uri.parse(page).host.orEmpty()
+            // Vừa đổi chất lượng: luồng mới chạy lại từ đầu → mở ở đúng chỗ đang xem.
+            val switched = qualitySwitch?.takeIf { it.key == key && SystemClock.uptimeMillis() < it.untilMs }
+            qualitySwitch = null
+            smoothSwitchedTo = switched?.label?.takeIf { it.isNotEmpty() }
+            // (Đã bấm Back thôi chờ rồi tự xem tiếp trên trang: video web đã chạy được một đoạn thì theo vị trí của nó.)
+            val switchedSec = switched?.takeIf { it.waiting || stream.positionSec < QUALITY_SWITCH_FRESH_SEC }?.positionSec?.let {
+                if (stream.durationSec > 0) it.coerceAtMost((stream.durationSec - 5).coerceAtLeast(0.0)) else it
+            }
             // Video web chưa kịp tua về chỗ lần trước (vừa mở từ "Xem tiếp") → trình phát mượt tự bắt đầu ở đó.
-            val startSec = PlaybackCodec.resumePosition(playback.get(page), stream.durationSec, stream.positionSec, playback.siteResumes(host))
+            val startSec = switchedSec
+                ?: PlaybackCodec.resumePosition(playback.get(page), stream.durationSec, stream.positionSec, playback.siteResumes(host))
                 ?: stream.positionSec
             val clean = TitleCleaner.clean(currentTab?.title, host)
             val episode = pageMeta.get(page)?.episode?.takeIf { it > 0 } ?: clean.episode
@@ -1618,6 +1656,15 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
                 REQ_SMOOTH,
             )
             handler.postDelayed(::hideSmoothTransition, SMOOTH_TRANSITION_HIDE_MS)
+            // Nút chất lượng của trang (thường nằm dưới trình phát, phải kéo xuống mới bấm được) → mục "Chất lượng" của
+            // trình phát mượt. Hỏi song song: trình phát mở ngay, danh sách tới sau.
+            TvNavBridge.video("sources") { sourcesJson ->
+                if (smoothPage != page) return@video
+                val qualities = PlayerOptions.qualitySources(PlayerOptions.parseSources(sourcesJson))
+                if (qualities.isNotEmpty()) {
+                    SmoothPlayerActivity.offerQualities(qualities.map { it.label }, qualities.indexOfFirst { it.active })
+                }
+            }
         }
     }
 
@@ -1646,6 +1693,8 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         smoothPage = null
         val suspended = smoothSuspended
         smoothSuspended = false
+        val switchedTo = smoothSwitchedTo
+        smoothSwitchedTo = null
         val code = data?.getIntExtra(SmoothPlayerActivity.EXTRA_RESULT, SmoothResult.BACK) ?: SmoothResult.BACK
         val pos = data?.getDoubleExtra(SmoothPlayerActivity.EXTRA_POSITION_SEC, smoothWebSec) ?: smoothWebSec
         val dur = data?.getDoubleExtra(SmoothPlayerActivity.EXTRA_DURATION_SEC, 0.0) ?: 0.0
@@ -1662,6 +1711,7 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         }
         when (code) {
             SmoothResult.NEXT -> openNextFromSmooth(page, suspended)
+            SmoothResult.QUALITY -> switchQualityFromSmooth(page, suspended, data?.getStringExtra(SmoothPlayerActivity.EXTRA_QUALITY), pos)
             SmoothResult.ENDED -> {
                 if (suspended) tabs.resumeCurrent() else exitAnyFullscreen()
                 onPlaybackPosition(page, dur, dur, flush = true, ended = true) // thẻ "Tập tiếp theo" (nếu có)
@@ -1671,8 +1721,16 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
                     // Chỉ thôi dùng trình phát mượt cho trang này khi nó chưa phát được khung hình nào; đang xem mà
                     // rớt mạng thì lần sau vẫn thử lại.
                     val started = data?.getBooleanExtra(SmoothPlayerActivity.EXTRA_STARTED, false) == true
-                    if (!started) settings.smoothFailedHosts = settings.smoothFailedHosts + Uri.parse(page).host.orEmpty()
-                    showToast(if (started) "Mất kết nối tới luồng video · chuyển sang trình phát của trang" else "Trình phát mượt không phát được trang này · dùng trình phát của trang")
+                    // Lỗi ngay sau khi đổi chất lượng là lỗi của riêng mức đó (vd. máy không giải mã nổi 4K), không phải
+                    // của cả trang.
+                    if (!started && switchedTo == null) settings.smoothFailedHosts = settings.smoothFailedHosts + Uri.parse(page).host.orEmpty()
+                    showToast(
+                        when {
+                            started -> "Mất kết nối tới luồng video · chuyển sang trình phát của trang"
+                            switchedTo != null -> "Trình phát mượt không phát được mức $switchedTo · dùng trình phát của trang"
+                            else -> "Trình phát mượt không phát được trang này · dùng trình phát của trang"
+                        },
+                    )
                 }
                 if (suspended) { // trang đã được giải phóng → nạp lại, tự phát toàn màn hình, tua về chỗ vừa xem
                     smoothSuppressUntilMs = now + SMOOTH_SUPPRESS_MS
@@ -1697,6 +1755,55 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
                 }
             }
         }
+    }
+
+    /**
+     * Người xem chọn một nút chất lượng của trang ngay trong trình phát mượt: app bấm nút đó hộ (khỏi phải kéo trang
+     * xuống), nhớ mức ấy cho tên miền, rồi trình phát mượt tự mở lại ở đúng chỗ đang xem. Màn hình chờ che trang trong
+     * lúc trang đổi nguồn.
+     */
+    private fun switchQualityFromSmooth(page: String, suspended: Boolean, label: String?, positionSec: Double) {
+        if (label.isNullOrBlank()) {
+            if (suspended) tabs.resumeCurrent() else exitAnyFullscreen()
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        val key = PlaybackCodec.key(page)
+        qualitySwitch = QualitySwitch(key, label, positionSec, now + SMOOTH_NEXT_WINDOW_MS)
+        smoothReturnedAtMs = 0
+        smoothAwaitNextUntilMs = now + SMOOTH_NEXT_WINDOW_MS // trang đang dựng lại trình phát: kiên nhẫn chờ luồng mới
+        // Luồng mới chạy lại từ đầu: nếu rốt cuộc phải xem bằng trình phát của trang thì nó cũng tua về chỗ đang xem.
+        forceResumeUntilMs = now + SMOOTH_NEXT_WINDOW_MS
+        showSmoothTransition("Đang chuyển sang $label…", hint = "Phim sẽ chạy tiếp ở đúng chỗ đang xem  ·  Back: thôi chờ")
+        if (suspended) {
+            // Trang đã được giải phóng: ghi mức vừa chọn rồi nạp lại trang — tvnav bấm sẵn nút đó ngay khi trang lên,
+            // F12 tự phát + toàn màn hình → trình phát mượt mở lại.
+            TvNavBridge.qualityPref(Uri.parse(page).host.orEmpty(), label) {
+                if (qualitySwitch?.let { it.key == key && it.waiting } == true) resumeAfterKill = true // chưa bấm Back thôi chờ
+                tabs.resumeCurrent()
+            }
+            return
+        }
+        val source = VideoSource(label, active = false, quality = true)
+        TvNavBridge.video("source", PlayerOptions.pick(source, fullscreen = true)) { json ->
+            if (json?.has("picked") == true || qualitySwitch?.let { it.key == key && it.waiting } != true) return@video
+            // Trang không còn nút đó (hoặc không trả lời) → xem tiếp luồng cũ ở chỗ đang xem.
+            qualitySwitch = QualitySwitch(key, "", positionSec, SystemClock.uptimeMillis() + SMOOTH_NEXT_WINDOW_MS)
+            hideSmoothTransition()
+            showToast("Trang không đổi được sang $label · xem tiếp mức cũ")
+            maybeOpenSmoothPlayer(force = true)
+        }
+    }
+
+    /**
+     * Back trên màn hình chờ đổi chất lượng: thôi chờ, về trang. Trang vẫn đổi nguồn như đã chọn; vị trí đang xem được
+     * giữ lại ([qualitySwitch]) nên phim chạy lại (tự chạy hoặc bấm OK) vẫn mở đúng chỗ.
+     */
+    private fun cancelQualitySwitch() {
+        qualitySwitch?.waiting = false
+        resumeAfterKill = null
+        hideSmoothTransition()
+        showToast("Đã thôi chờ · bấm OK trên trình phát để xem")
     }
 
     /** Trình phát mượt hết tập: mở tập kế (tự phát + toàn màn hình → trình phát mượt mở lại), che màn hình chờ. */
@@ -1725,20 +1832,52 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
 
     private fun awaitingSmoothNext() = SystemClock.uptimeMillis() < smoothAwaitNextUntilMs
 
-    /** Màn hình đen "Đang mở tập…" che trang trong lúc chuyển tập giữa hai lần trình phát mượt. */
-    private fun showSmoothTransition(text: String, timeoutMs: Long = SMOOTH_NEXT_WINDOW_MS) {
+    /**
+     * Màn hình chờ che trang trong lúc chuyển tập / đổi chất lượng giữa hai lần trình phát mượt: vòng xoay, việc đang làm
+     * ("Đang mở tập…") và dòng nhắc phím ([hint], nếu có).
+     */
+    private fun showSmoothTransition(text: String, timeoutMs: Long = SMOOTH_NEXT_WINDOW_MS, hint: String? = null) {
         val root = findViewById<ViewGroup>(R.id.root)
-        val view = smoothTransition ?: TextView(this).apply {
+        val view = smoothTransition ?: LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
             setBackgroundColor(0xFF000000.toInt())
-            setTextColor(getColor(R.color.text))
-            textSize = 22f
-            gravity = android.view.Gravity.CENTER
             elevation = dp(30f)
+            val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+            addView(
+                ProgressBar(context).apply {
+                    isIndeterminate = true
+                    indeterminateTintList = ColorStateList.valueOf(getColor(R.color.accent))
+                },
+                LinearLayout.LayoutParams(dp(40f).toInt(), dp(40f).toInt()),
+            )
+            addView(
+                TextView(context).apply {
+                    setTextColor(getColor(R.color.text))
+                    textSize = 22f
+                    gravity = Gravity.CENTER
+                    smoothTransitionText = this
+                },
+                LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(22f).toInt() },
+            )
+            addView(
+                TextView(context).apply {
+                    setTextColor(getColor(R.color.text_dim))
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    smoothTransitionHint = this
+                },
+                LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(10f).toInt() },
+            )
         }.also {
             smoothTransition = it
             root.addView(it, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
-        view.text = text
+        smoothTransitionText?.text = text
+        smoothTransitionHint?.let {
+            it.text = hint.orEmpty()
+            it.visibility = if (hint == null) View.GONE else View.VISIBLE
+        }
         view.visibility = View.VISIBLE
         handler.removeCallbacks(transitionTimeout)
         handler.postDelayed(transitionTimeout, timeoutMs)
@@ -2122,6 +2261,15 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
                 }
             }
             return super.dispatchKeyEvent(event)
+        }
+
+        // Màn hình chờ "Đang chuyển sang 4K…": Back = thôi chờ; phím khác bỏ qua (trang phía sau đang dựng lại trình phát).
+        if (qualitySwitch?.waiting == true && smoothTransition?.visibility == View.VISIBLE) {
+            if (code == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_UP) cancelQualitySwitch()
+                return true
+            }
+            if (!event.isSystem) return true // phím âm lượng… vẫn chạy như thường
         }
 
         // Màn hình chờ "Đang mở…" (mở phim từ trang chủ): Back = thôi tự phát; phím nào cũng trả lại màn hình.
@@ -2641,6 +2789,8 @@ class MainActivity : Activity(), CursorController.Callbacks, TabManager.Listener
         private const val SMOOTH_COOLDOWN_MS = 4_000L
         private const val SMOOTH_NEXT_RETRIES = 40
         private const val SMOOTH_NEXT_WINDOW_MS = 45_000L
+        /** Video web của nguồn vừa đổi còn ở dưới mốc này = mới bắt đầu, chưa tự tua về chỗ đang xem. */
+        private const val QUALITY_SWITCH_FRESH_SEC = 5.0
         private const val SMOOTH_TRANSITION_HIDE_MS = 1_500L
         private const val SMOOTH_SUPPRESS_MS = 120_000L
         private const val BACK_RESUME_WINDOW_MS = 600_000L

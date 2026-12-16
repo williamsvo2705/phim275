@@ -84,6 +84,11 @@ object SmoothResult {
     const val ERROR = 3
     /** Hết phim (hoặc chọn "xem ngay" trên thẻ) và trang có tập kế: mở tập kế, rồi mở lại trình phát mượt. */
     const val NEXT = 4
+    /**
+     * Người xem chọn một nút chất lượng của trang (mỗi nút một luồng riêng, vd. YanHH3D: 1080 / HD / 4K): trang đổi
+     * nguồn, rồi trình phát mượt mở lại ở đúng chỗ đang xem.
+     */
+    const val QUALITY = 5
 
     /** Video cao hơn mức này (vd. 4K) cần tải trước nhiều hơn rồi mới phát để bộ giải mã kịp chạy đều. */
     const val HIGH_RES_HEIGHT = 1440

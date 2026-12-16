@@ -61,6 +61,13 @@ object TvNavBridge {
      */
     fun stream(callback: (JSONObject?) -> Unit) = request(JSONObject().put("type", "stream"), callback)
 
+    /**
+     * Nhớ nút chất lượng người xem chọn cho một tên miền ([label] = chữ trên nút, vd. "4K"): trang nào của tên miền đó
+     * mở ra, tvnav cũng bấm sẵn nút ấy. [callback] chạy khi đã ghi xong (hoặc không ghi được).
+     */
+    fun qualityPref(host: String, label: String, callback: () -> Unit) =
+        request(JSONObject().put("type", "qualityPref").put("host", host).put("label", label)) { callback() }
+
     private fun request(message: JSONObject, callback: (JSONObject?) -> Unit) {
         val p = port
         if (p == null) {

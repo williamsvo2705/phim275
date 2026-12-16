@@ -35,8 +35,15 @@ data class VideoInfo(
     }
 }
 
-/** Nút chọn server / bản dịch trên trang ("Server 1", "Vietsub", "1080"…). */
-data class VideoSource(val label: String, val active: Boolean)
+/** Nút chọn server / bản dịch / chất lượng trên trang ("Server 1", "Vietsub", "1080", "4K-"…). */
+data class VideoSource(
+    val label: String,
+    val active: Boolean,
+    /** Nút chất lượng: mỗi nút là một luồng riêng của trang (vd. YanHH3D: 1080 / 1080- / HD / 4K / 4K-). */
+    val quality: Boolean = false,
+    /** Vị trí của nút trong danh sách trang gửi về — gửi lại kèm nhãn khi chọn. */
+    val index: Int = -1,
+)
 
 /** Tua bằng remote: giữ ◀ ▶ thì tua nhanh dần, cộng dồn rồi tua một lần khi buông phím (thuần, có unit test). */
 object SeekPolicy {
@@ -91,13 +98,13 @@ object PlayerOptions {
         return levels.indices.sortedWith(compareBy({ number(levels[it]) != null }, { -(number(levels[it]) ?: 0) }, { it }))
     }
 
-    /** { sources: [{ l, a }] } → danh sách nguồn; ít hơn 2 nút thì không có gì để chọn. */
+    /** { sources: [{ l, a, q }] } → danh sách nguồn; ít hơn 2 nút thì không có gì để chọn. */
     fun parseSources(json: JSONObject?): List<VideoSource> {
         val arr = json?.optJSONArray("sources") ?: return emptyList()
         val out = (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
             val label = o.optString("l").replace(Regex("\\s+"), " ").trim()
-            if (label.isEmpty()) null else VideoSource(label, o.optBoolean("a"))
+            if (label.isEmpty()) null else VideoSource(label, o.optBoolean("a"), o.optBoolean("q"), i)
         }
         return if (out.size >= 2) out else emptyList()
     }
@@ -105,6 +112,18 @@ object PlayerOptions {
     /** Giá trị hiển thị: các nút đang chọn ("Thuyết Minh · 1080"), không rõ thì "Chọn". */
     fun sourcesSummary(sources: List<VideoSource>): String =
         sources.filter { it.active }.joinToString(" · ") { it.label }.ifEmpty { "Chọn" }
+
+    /** Các nút chất lượng của trang — từ 2 nút trở lên mới là một lựa chọn (mục "Chất lượng"). */
+    fun qualitySources(sources: List<VideoSource>): List<VideoSource> =
+        sources.filter { it.quality }.takeIf { it.size >= 2 }.orEmpty()
+
+    /** Các nút còn lại (server, bản dịch) cho mục "Nguồn phát / bản dịch". */
+    fun otherSources(sources: List<VideoSource>): List<VideoSource> =
+        (if (qualitySources(sources).isEmpty()) sources else sources.filter { !it.quality }).takeIf { it.size >= 2 }.orEmpty()
+
+    /** Lệnh chọn một nút gửi cho trang: vị trí + nhãn (trang dựng lại danh sách thì vẫn tìm đúng nút theo nhãn). */
+    fun pick(source: VideoSource, fullscreen: Boolean = false): JSONObject =
+        JSONObject().put("i", source.index).put("l", source.label).put("fs", fullscreen)
 
     fun parse(json: JSONObject?): VideoInfo? {
         if (json == null) return null

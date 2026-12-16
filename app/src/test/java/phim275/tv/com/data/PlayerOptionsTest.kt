@@ -85,6 +85,44 @@ class PlayerOptionsTest {
         assertEquals(emptyList<VideoSource>(), PlayerOptions.parseSources(null))
     }
 
+    @Test fun `nút chất lượng của trang tách khỏi nút server và bản dịch`() {
+        // YanHH3D: 5 nút chất lượng (mỗi nút một luồng) + 2 thẻ bản dịch.
+        fun src(label: String, active: Boolean = false, quality: Boolean = false) =
+            JSONObject().put("l", label).put("a", active).put("q", quality)
+        val json = JSONObject().put(
+            "sources",
+            JSONArray()
+                .put(src("1080", active = true, quality = true)).put(src("1080-", quality = true))
+                .put(src("HD", quality = true)).put(src("4K", quality = true)).put(src("4K-", quality = true))
+                .put(src("Thuyết Minh", active = true)).put(src("Vietsub")),
+        )
+        val sources = PlayerOptions.parseSources(json)
+        val quality = PlayerOptions.qualitySources(sources)
+        assertEquals(listOf("1080", "1080-", "HD", "4K", "4K-"), quality.map { it.label })
+        assertEquals("1080", PlayerOptions.sourcesSummary(quality))
+        assertEquals(listOf("Thuyết Minh", "Vietsub"), PlayerOptions.otherSources(sources).map { it.label })
+        // Lệnh chọn gửi lại đúng vị trí trong danh sách của trang, kèm nhãn.
+        val pick = PlayerOptions.pick(quality[3], fullscreen = true)
+        assertEquals(3, pick.getInt("i"))
+        assertEquals("4K", pick.getString("l"))
+        assertEquals(true, pick.getBoolean("fs"))
+        assertEquals(5, PlayerOptions.pick(PlayerOptions.otherSources(sources)[0]).getInt("i"))
+
+        // Chỉ một nút trông như chất lượng (nhãn "HD" lẻ) → không phải lựa chọn chất lượng, vẫn là nguồn thường.
+        val lone = PlayerOptions.parseSources(
+            JSONObject().put("sources", JSONArray().put(src("Server 1", active = true)).put(src("Server 2")).put(src("HD", quality = true))),
+        )
+        assertEquals(emptyList<VideoSource>(), PlayerOptions.qualitySources(lone))
+        assertEquals(listOf("Server 1", "Server 2", "HD"), PlayerOptions.otherSources(lone).map { it.label })
+
+        // Trang chỉ có nút chất lượng → mục "Nguồn phát / bản dịch" không còn gì.
+        val onlyQuality = PlayerOptions.parseSources(
+            JSONObject().put("sources", JSONArray().put(src("720", quality = true)).put(src("1080", quality = true))),
+        )
+        assertEquals(2, PlayerOptions.qualitySources(onlyQuality).size)
+        assertEquals(emptyList<VideoSource>(), PlayerOptions.otherSources(onlyQuality))
+    }
+
     @Test fun `trang không cho chọn chất lượng hoặc dữ liệu hỏng`() {
         val html5 = PlayerOptions.parse(JSONObject().put("engine", "html5").put("rate", 1.5))!!
         assertEquals(emptyList<String>(), html5.levels)

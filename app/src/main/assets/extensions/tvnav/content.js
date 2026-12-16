@@ -196,14 +196,16 @@
             const h = hls();
             if ( h !== null ) {
                 try {
-                    out.levels.push('Tự động');
+                    // Luồng chỉ có một mức thì không có "Tự động" để chọn (bảng ghi "chỉ có 1 mức").
+                    const many = h.levels.length > 1;
+                    if ( many ) { out.levels.push('Tự động'); }
                     for ( let i = 0; i < h.levels.length; i++ ) {
                         const l = h.levels[i] || {};
                         out.levels.push(l.height ? `${l.height}p` : `${Math.round((l.bitrate || 0) / 1000)} kbps`);
                     }
                     // Mức vừa chọn chỉ có hiệu lực từ đoạn video kế tiếp → báo mức đang tải (loadLevel).
                     const lv = Number.isInteger(h.loadLevel) && h.loadLevel >= 0 ? h.loadLevel : Number(h.currentLevel);
-                    out.level = h.autoLevelEnabled ? 0 : lv + 1;
+                    out.level = !many ? 0 : h.autoLevelEnabled ? 0 : lv + 1;
                     out.engine = 'hls.js';
                 } catch { }
             }
@@ -240,7 +242,7 @@
                     try { p.setCurrentQuality(value); } catch { }
                 } else {
                     const h = hls();
-                    if ( h !== null ) { try { h.currentLevel = value === 0 ? -1 : value - 1; } catch { } }
+                    if ( h !== null && h.levels.length > 1 ) { try { h.currentLevel = value === 0 ? -1 : value - 1; } catch { } }
                 }
             }
             return new Promise(resolve => setTimeout(( ) => resolve(info(v)), msg.cmd === 'info' ? 0 : 300));
@@ -1222,6 +1224,7 @@
     const AUTOPLAY_TRY_MS = [ 1500, 3000, 4500, 6000, 8000, 10000, 13000, 16000, 20000, 25000, 31000, 38000 ];
     const AUTOPLAY_SETTLE_MS = 1500;    // trình phát trong iframe vừa tải xong: chờ nó dựng nút ▶ rồi mới chạm
     const AUTOPLAY_RETAP_MS = 4000;
+    const AUTOPLAY_RECHECK_MS = [ 500, 1000 ];
     let autoplay = null;                // { t, fs, taps, lastTap }
     try {
         const raw = sessionStorage.getItem(AUTOPLAY_KEY);
@@ -1317,14 +1320,22 @@
             autoplay.lastTap = Date.now();
             select(player);
             activate(); // chạm thật (cử chỉ người dùng) → trình phát chịu phát cả khi có tiếng
+            // Phim thường chạy ngay sau cú chạm: xem lại sớm để vào toàn màn hình liền, khỏi chờ tới nhịp thử kế
+            // (cách nhau 1,5 giây trở lên). Chưa chạy thì lần xem lại không làm gì — không chạm thêm trong 4 giây.
+            for ( const ms of AUTOPLAY_RECHECK_MS ) { setTimeout(tryAutoplay, ms); }
         });
     }
 
-    // ── Nguồn phát / bản dịch ───────────────────────────────────────────────
-    // Nút chọn server hay bản dịch ngay trên trang (ngoài trình phát): "Server 1", "#2", "1080",
-    // "Vietsub", "Thuyết minh", "Phụ đề #1"… → app đưa vào bảng Tùy chọn video.
-    const SOURCE_TEXT = /^(?:server|sever|sv|nguon|link|backup|du phong|vip)\b|^#\d{1,2}$|vietsub|thuyet minh|long tieng|song ngu|phu de|^(?:4k|fhd|hd|sd)$|^(?:2160|1440|1080|720|480|360)p?$/;
+    // ── Nguồn phát / bản dịch / chất lượng ──────────────────────────────────
+    // Nút chọn server, bản dịch hay chất lượng ngay trên trang (ngoài trình phát): "Server 1", "#2", "Vietsub",
+    // "Thuyết minh", "Phụ đề #1", "1080", "4K-"… → app đưa vào bảng Tùy chọn video và mục Chất lượng của trình phát mượt.
+    // Nút chất lượng (q): mỗi nút là một luồng riêng, thường nằm dưới trình phát nên phải kéo xuống mới chọn được
+    // (vd. YanHH3D: 1080 / 1080- / HD / 4K / 4K-; dấu "-" là máy chủ phụ của cùng chất lượng).
+    const SOURCE_TEXT = /^(?:server|sever|sv|nguon|link|backup|du phong|vip)\b|^#\d{1,2}$|vietsub|thuyet minh|long tieng|song ngu|phu de/;
+    const QUALITY_TEXT = /^(?:4k|2k|uhd|fhd|full hd|hd|sd|(?:2160|1440|1080|720|480|360)p?)[-+]?$/;
     const MAX_SOURCES = 12;
+    const MAX_CANDIDATES = 60;      // trang dán nhãn "Vietsub" khắp nơi: dừng quét sớm
+    const samePage =href => href.split('#')[0] === location.href.split('#')[0];
 
     function sourceButtons() {
         const out = [];
@@ -1333,46 +1344,136 @@
             const raw = el.textContent;
             if ( raw.length > 40 ) { continue; }
             const text = fold(raw);
-            if ( text.length < 2 || text.length > 30 || !SOURCE_TEXT.test(text) || /^(?:tap|ep|episode)\b/.test(text) ) { continue; }
+            const q = QUALITY_TEXT.test(text);
+            if ( text.length < 2 || text.length > 30 || (!q && !SOURCE_TEXT.test(text)) || /^(?:tap|ep|episode)\b/.test(text) ) { continue; }
             // Lớp bọc ngoài cùng chữ y hệt → để lớp ngoài đại diện (thường là nút thật).
             const parent = el.parentElement;
             if ( parent !== null && parent.textContent.length <= 40 && fold(parent.textContent) === text ) { continue; }
             // Nhãn dán trên ảnh bìa phim khác ("Vietsub", "4K" trong thẻ <a> trỏ trang khác) → không phải nút nguồn.
             const link = el.closest('a[href]');
             if ( link !== null && link !== el && fold(link.textContent) !== text ) { continue; }
+            // Nhãn chất lượng mà bấm vào là sang trang khác (nhãn "HD" phủ kín ảnh bìa) → không phải nút đổi chất lượng.
+            if ( q && link !== null && /^https?:/.test(link.href) && !samePage(link.href) ) { continue; }
             const r = el.getBoundingClientRect();
             if ( r.width < 8 || r.height < 8 ) { continue; }
             // Nút thật: chính nó, hoặc liên kết / nút bên trong (vd. <li class="active"><a>Vietsub</a></li>).
             const BTN = 'a[href], button, [role=button], [role=tab], [onclick]';
+            // Khung bọc nhiều nút đứng liền nhau (chữ dính lại thành "Thuyết MinhVietsub") không phải là một nút.
+            if ( !el.matches(BTN) && el.querySelectorAll(BTN).length > 1 ) { continue; }
             const target = el.matches(BTN) || getComputedStyle(el).cursor === 'pointer' ? el : el.querySelector(BTN);
             if ( target === null ) { continue; }
             const label = raw.replace(/\s+/g, ' ').trim();
             const key = `${label}|${r.top >> 3}`;
             if ( seen.has(key) ) { continue; }
             seen.add(key);
-            out.push({ el: target, label, active: isActiveEp(el) || (target !== el && isActiveEp(target)) });
-            if ( out.length >= MAX_SOURCES ) { break; }
+            out.push({ el: target, label, active: isActiveEp(el) || (target !== el && isActiveEp(target)), q, box: groupOf(el) });
+            if ( out.length >= MAX_CANDIDATES ) { break; }
         }
-        return out.length >= 2 ? out : [];
+        // Nút chất lượng thật đứng thành một cụm, mỗi nút một nhãn: giữ cụm nhiều nhãn nhất (từ 2 nhãn trở lên);
+        // nhãn "HD" lẻ loi ở chỗ khác chỉ là chữ trang trí.
+        const boxes = new Map();
+        for ( const s of out ) {
+            if ( !s.q ) { continue; }
+            const labels = boxes.get(s.box) || new Set();
+            labels.add(s.label);
+            boxes.set(s.box, labels);
+        }
+        let best = null;
+        for ( const [ box, labels ] of boxes ) {
+            if ( labels.size >= 2 && (best === null || labels.size > boxes.get(best).size) ) { best = box; }
+        }
+        const taken = new Set();
+        const list = [];
+        for ( const s of out ) {
+            if ( s.q ) {
+                if ( s.box !== best || taken.has(s.label) ) { continue; }
+                taken.add(s.label);
+            }
+            list.push(s);
+        }
+        // Trang nhiều nút: giữ trọn cụm chất lượng, phần còn lại lấy theo thứ tự trên trang.
+        const kept = list.filter(s => s.q).slice(0, MAX_SOURCES);
+        const room = MAX_SOURCES - kept.length;
+        const others = new Set(list.filter(s => !s.q).slice(0, Math.max(0, room)));
+        const result = list.filter(s => (s.q && kept.includes(s)) || others.has(s));
+        return result.length >= 2 ? result : [];
+    }
+
+    const sourcesReply = list => ({ sources: list.map(s => ({ l: s.label, a: s.active, q: s.q })) });
+
+    /** Nút app muốn chọn: `value` là vị trí (bảng Tùy chọn video cũ) hoặc { i, l, fs } — ưu tiên đúng vị trí, lệch thì tìm theo nhãn. */
+    function wantedSource(list, value) {
+        if ( !isObj(value) ) {
+            const index = Number(value);
+            return Number.isInteger(index) && index >= 0 && index < list.length ? index : -1;
+        }
+        const label = typeof value.l === 'string' ? value.l : null;
+        const i = Number(value.i);
+        if ( Number.isInteger(i) && i >= 0 && i < list.length && (label === null || list[i].label === label) ) { return i; }
+        return label === null ? -1 : list.findIndex(s => s.label === label);
+    }
+
+    // Chất lượng người xem chọn (trong app hoặc bấm thẳng trên trang) được nhớ theo tên miền: tập nào mở ra cũng bấm
+    // sẵn nút đó — không phải kéo xuống chọn lại mỗi tập.
+    const hasStorage = typeof browser !== 'undefined' && browser.storage && browser.storage.local;
+    function rememberQuality(label) {
+        if ( typeof browser === 'undefined' || !browser.runtime ) { return; }
+        browser.runtime.sendMessage({ type: 'qualityPref', host: location.hostname, label }).catch(( ) => {});
+    }
+    const QUALITY_PREF_TRIES = 3;
+    let qualityPrefDone = false;
+    function applyQualityPref(attempt) {
+        if ( qualityPrefDone || !hasStorage ) { return; }
+        browser.storage.local.get('qualityPref').then(r => {
+            const want = isObj(r) && isObj(r.qualityPref) ? r.qualityPref[location.hostname] : null;
+            if ( qualityPrefDone || typeof want !== 'string' || want === '' ) { return; }
+            const list = sourceButtons().filter(s => s.q);
+            const hit = list.find(s => s.label === want);
+            if ( hit === undefined ) {
+                // Danh sách nút dựng muộn → thử lại; có danh sách mà không có nhãn đã nhớ (tập này thiếu mức đó) → thôi.
+                if ( list.length === 0 && attempt + 1 < QUALITY_PREF_TRIES ) { setTimeout(( ) => applyQualityPref(attempt + 1), 1500); }
+                return;
+            }
+            qualityPrefDone = true;
+            if ( !hit.active ) { hit.el.click(); }
+        }, ( ) => {});
+    }
+    if ( /^https?:$/.test(location.protocol) ) {
+        applyQualityPref(0);
+        // Người xem bấm thẳng một nút chất lượng trên trang → cũng nhớ.
+        addEventListener('click', ev => {
+            if ( !ev.isTrusted || !(ev.target instanceof Element) ) { return; }
+            const el = ev.target.closest('a, button, [role=button], [role=tab], li, span, div');
+            if ( el === null || el.textContent.length > 12 || !QUALITY_TEXT.test(fold(el.textContent)) ) { return; }
+            const hit = sourceButtons().find(s => s.q && (s.el === el || s.el.contains(el) || el.contains(s.el)));
+            if ( hit !== undefined ) { qualityPrefDone = true; rememberQuality(hit.label); }
+        }, true);
     }
 
     if ( typeof browser !== 'undefined' && browser.runtime && browser.runtime.onMessage ) browser.runtime.onMessage.addListener(msg => {
         if ( !isObj(msg) || msg.phim275Video !== true ) { return; }
         if ( msg.cmd !== 'sources' && msg.cmd !== 'source' ) { return; }
         let list = sourceButtons();
-        const index = Number(msg.value);
-        if ( msg.cmd === 'source' && Number.isInteger(index) && index >= 0 && index < list.length ) {
-            // Đổi server thường dựng lại trình phát → tự phát lại (giữ toàn màn hình nếu đang toàn màn hình).
-            autoplay = { t: Date.now(), fs: isFullscreen() };
+        const index = msg.cmd === 'source' ? wantedSource(list, msg.value) : -1;
+        if ( index >= 0 ) {
+            // Đổi nguồn thường dựng lại trình phát → tự phát lại; giữ toàn màn hình nếu đang toàn màn hình, hoặc khi
+            // app yêu cầu (fs: đang xem bằng trình phát mượt → nguồn mới phát là mở lại trình phát mượt).
+            const appFs = isObj(msg.value) && msg.value.fs === true;
+            autoplay = { t: Date.now(), fs: appFs || isFullscreen() };
             if ( pseudoFull !== null ) { setPseudoFullscreen(null, false); }
+            // Trình phát mượt chỉ mở lại khi trang VÀO toàn màn hình: khung bao trình phát còn giữ toàn màn hình qua lần
+            // đổi nguồn thì không có lần "vào" nào nữa → thoát trước (app đang che màn hình chờ nên không thấy giật).
+            if ( appFs && document.fullscreenElement ) { try { document.exitFullscreen().catch(( ) => {}); } catch { } }
+            qualityPrefDone = true;
+            if ( list[index].q ) { rememberQuality(list[index].label); }
             list[index].el.click();
             scheduleAutoplay();
             return new Promise(resolve => setTimeout(( ) => {
                 list = sourceButtons();
-                resolve({ sources: list.map(s => ({ l: s.label, a: s.active })), picked: index });
+                resolve(Object.assign(sourcesReply(list), { picked: index }));
             }, 800));
         }
-        return Promise.resolve({ sources: list.map(s => ({ l: s.label, a: s.active })) });
+        return Promise.resolve(sourcesReply(list));
     });
 
     // Trang chính đã thật sự lên hình (Gecko chỉ chạy tiếp các khung sau khi khung trước đã vẽ ra màn hình) → app tắt
