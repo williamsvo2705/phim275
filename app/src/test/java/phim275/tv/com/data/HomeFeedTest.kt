@@ -67,6 +67,51 @@ class HomeFeedTest {
         assertTrue(done.continueWatching.isEmpty())
     }
 
+    @Test fun `tập kế mới mở vài giây rồi thoát thì vẫn được mời`() {
+        val finished5 = PageMeta(image = "https://img.vn/a.jpg", episode = 5, nextUrl = ep(6), nextLabel = "Tập 6", finishedMs = 40)
+        val feed = HomeFeed.build(
+            history = listOf(Link(ep(6), title(6), 50), Link(ep(5), title(5), 30), Link(ep(2), title(2), 5)), bookmarks = emptyList(),
+            // Tập 6 mới xem 12 giây; tập 2 bỏ dở từ trước khi xem xong tập 5.
+            playback = mapOf(ep(6) to watching(12.0, 50), ep(2) to watching(900.0, 5)),
+            meta = mapOf(ep(5) to finished5),
+        )
+        val card = feed.continueWatching.single()
+        assertEquals(ep(6), card.url)
+        assertEquals(HomeFeed.KIND_NEXT, card.kind)
+        assertEquals("Tập 6 · chưa xem", card.sub)
+    }
+
+    @Test fun `đã xem xong tập sau thì không mời lại tập cũ còn dở hay tập bị nhảy cóc`() {
+        val feed = HomeFeed.build(
+            history = listOf(Link(ep(9), title(9), 90), Link(ep(8), title(8), 80), Link(ep(5), title(5), 30), Link(ep(2), title(2), 5)),
+            bookmarks = emptyList(),
+            playback = mapOf(ep(2) to watching(900.0, 5)), // bỏ dở tập 2 từ lâu
+            meta = mapOf(
+                ep(5) to PageMeta(episode = 5, nextUrl = ep(6), nextLabel = "Tập 6", finishedMs = 40), // nhảy cóc tập 6, 7
+                ep(8) to PageMeta(episode = 8, nextUrl = ep(9), nextLabel = "Tập 9", finishedMs = 85),
+                ep(9) to PageMeta(episode = 9, finishedMs = 95), // tập mới nhất, chưa có tập kế
+            ),
+        )
+        assertTrue("xem tới tập mới nhất rồi thì không còn gì để mời", feed.continueWatching.isEmpty())
+        assertEquals("bộ phim vẫn nằm ở hàng Vừa mở", listOf(ep(9)), feed.recent.map { it.url })
+    }
+
+    @Test fun `xem lại dở một tập cũ sau khi đã xem tới tập sau thì vẫn hiện tập đang xem`() {
+        val feed = HomeFeed.build(
+            history = listOf(Link(ep(2), title(2), 120), Link(ep(9), title(9), 90)), bookmarks = emptyList(),
+            playback = mapOf(ep(2) to watching(900.0, 120)), // mới xem lại hôm nay
+            meta = mapOf(ep(9) to PageMeta(episode = 9, finishedMs = 95)),
+        )
+        assertEquals(listOf(ep(2)), feed.continueWatching.map { it.url })
+        // Đang xem dở tập 9, sau đó có người xem lại xong tập 3: tập 9 vẫn là chỗ đang xem.
+        val later = HomeFeed.build(
+            history = listOf(Link(ep(3), title(3), 130), Link(ep(9), title(9), 90)), bookmarks = emptyList(),
+            playback = mapOf(ep(9) to watching(600.0, 90)),
+            meta = mapOf(ep(3) to PageMeta(episode = 3, nextUrl = ep(4), finishedMs = 140), ep(4) to PageMeta(episode = 4, finishedMs = 20)),
+        )
+        assertEquals(listOf(ep(9)), later.continueWatching.map { it.url })
+    }
+
     @Test fun `trang lỗi, trang chưa có tiêu đề và trang tìm kiếm không lên trang chủ`() {
         val feed = HomeFeed.build(
             history = listOf(

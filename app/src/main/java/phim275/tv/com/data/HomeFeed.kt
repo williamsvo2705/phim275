@@ -52,6 +52,13 @@ object HomeFeed {
     private fun usableTitle(title: String?, url: String): Boolean =
         !title.isNullOrBlank() && title != url && !LinkStore.isErrorTitle(title)
 
+    /** Một ứng viên cho hàng "Xem tiếp": thẻ, bộ phim của nó và số tập (nếu biết). */
+    private class Candidate(val series: String, val card: Card, val episode: Int?)
+
+    /** Mới mở vài giây rồi thoát: chưa thành "xem dở" (chưa có thẻ riêng), cũng chưa phải xem xong. */
+    private fun barelyOpened(p: Playback): Boolean =
+        p.positionSec < PlaybackCodec.MIN_RESUME_SEC && !PlaybackCodec.isFinished(p.positionSec, p.durationSec)
+
     fun build(
         history: List<Link>,
         bookmarks: List<Link>,
@@ -67,7 +74,7 @@ object HomeFeed {
         fun episodeLabel(n: Int?) = if (n != null && n > 0) "Tập $n" else null
 
         // ── Xem tiếp ──
-        val candidates = ArrayList<Pair<String, Card>>() // (khóa bộ phim, thẻ)
+        val candidates = ArrayList<Candidate>()
         for ((key, p) in playback) {
             if (!LinkStore.isRecordable(key) || p.positionSec < PlaybackCodec.MIN_RESUME_SEC || PlaybackCodec.isFinished(p.positionSec, p.durationSec)) continue
             val host = hostOf(key)
@@ -76,24 +83,41 @@ object HomeFeed {
             val ep = m?.episode?.takeIf { it > 0 } ?: clean.episode
             val left = "Còn " + PlaybackCodec.formatTime(p.durationSec - p.positionSec)
             val sub = listOfNotNull(episodeLabel(ep), left).joinToString(" · ")
-            candidates += "$host|${TitleCleaner.seriesKey(clean.name)}" to
-                Card(key, clean.name, sub, m?.image.orEmpty(), p.fraction, KIND_PLAY, host, p.timeMs)
+            candidates += Candidate("$host|${TitleCleaner.seriesKey(clean.name)}",
+                Card(key, clean.name, sub, m?.image.orEmpty(), p.fraction, KIND_PLAY, host, p.timeMs), ep)
         }
+        // Các tập đã xem xong của từng bộ (số tập → lần xem xong gần nhất): mốc để bỏ những thẻ đã thành chuyện cũ.
+        val finishedEpisodes = HashMap<String, HashMap<Int, Long>>()
         for ((key, m) in meta) {
-            if (m.finishedMs <= 0 || m.nextUrl.isEmpty()) continue
-            val nextKey = PlaybackCodec.key(m.nextUrl)
-            // Tập kế đã xem dở (đã có thẻ riêng) hoặc đã xem xong → không mời nữa.
-            if (nextKey == key || nextKey in playback || (meta[nextKey]?.finishedMs ?: 0L) > 0L) continue
+            if (m.finishedMs <= 0) continue
             val host = hostOf(key)
             val clean = TitleCleaner.clean(titleFor(key) ?: continue, host)
-            val label = m.nextLabel.ifBlank { episodeLabel((m.episode.takeIf { it > 0 } ?: clean.episode)?.plus(1)) ?: "Tập tiếp theo" }
-            candidates += "$host|${TitleCleaner.seriesKey(clean.name)}" to
-                Card(m.nextUrl, clean.name, "$label · chưa xem", m.image, 0.0, KIND_NEXT, host, m.finishedMs)
+            val series = "$host|${TitleCleaner.seriesKey(clean.name)}"
+            val ep = m.episode.takeIf { it > 0 } ?: clean.episode
+            if (ep != null && ep > 0) {
+                val bySeries = finishedEpisodes.getOrPut(series) { HashMap() }
+                bySeries[ep] = maxOf(bySeries[ep] ?: 0L, m.finishedMs)
+            }
+            if (m.nextUrl.isEmpty()) continue
+            val nextKey = PlaybackCodec.key(m.nextUrl)
+            // Tập kế đã xem dở (đã có thẻ riêng) hoặc đã xem xong → không mời nữa. Mới mở vài giây rồi thoát thì chưa
+            // có thẻ riêng: vẫn mời, kẻo cả bộ phim tụt về một tập cũ còn dở từ trước.
+            val next = playback[nextKey]
+            if (nextKey == key || (next != null && !barelyOpened(next)) || (meta[nextKey]?.finishedMs ?: 0L) > 0L) continue
+            val label = m.nextLabel.ifBlank { episodeLabel(ep?.plus(1)) ?: "Tập tiếp theo" }
+            candidates += Candidate(series, Card(m.nextUrl, clean.name, "$label · chưa xem", m.image, 0.0, KIND_NEXT, host, m.finishedMs), ep?.plus(1))
+        }
+        // Sau thời điểm của thẻ, người xem đã xem xong một tập ở phía sau nó → thẻ là chuyện cũ (tập bỏ dở, tập bị
+        // nhảy cóc từ trước): không mời lại. Không biết số tập (phim lẻ) thì giữ nguyên.
+        fun stale(c: Candidate): Boolean {
+            val episode = c.episode ?: return false
+            return finishedEpisodes[c.series]?.any { (ep, atMs) -> ep > episode && atMs > c.card.timeMs } == true
         }
         val seenSeries = HashSet<String>()
-        val continueWatching = candidates.sortedByDescending { it.second.timeMs }
-            .filter { seenSeries.add(it.first) }
-            .map { it.second }
+        val continueWatching = candidates.filterNot { stale(it) }
+            .sortedByDescending { it.card.timeMs }
+            .filter { seenSeries.add(it.series) }
+            .map { it.card }
             .take(MAX_CONTINUE)
         val continueKeys = continueWatching.map { PlaybackCodec.key(it.url) }.toSet()
 

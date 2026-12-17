@@ -143,4 +143,19 @@ class PlayerPolicyTest {
         assertEquals(21 * 60 + 20, PlayerPolicy.endsAtMinutes(21 * 60, 30 * 60.0, 1.5))
         assertEquals(15, PlayerPolicy.endsAtMinutes(23 * 60 + 45, 30 * 60.0, 1.0))
     }
+
+    @Test
+    fun `thong bao nap lai noi dung cho hong`() {
+        // 2001 / 2002: không nối được, quá hạn → đúng là chuyện mạng.
+        assertEquals(PlayerPolicy.RetryCause.NETWORK, PlayerPolicy.retryCause(2001))
+        assertEquals(PlayerPolicy.RetryCause.NETWORK, PlayerPolicy.retryCause(2002))
+        // 2004: máy chủ trả 403 / 404 / 5xx.
+        assertEquals(PlayerPolicy.RetryCause.SERVER, PlayerPolicy.retryCause(2004))
+        // 3001 (luồng sai định dạng), 1003 (trình phát kẹt), 4003 (bộ giải mã) → không đổ cho mạng.
+        assertEquals(PlayerPolicy.RetryCause.PLAYER, PlayerPolicy.retryCause(3001))
+        assertEquals(PlayerPolicy.RetryCause.PLAYER, PlayerPolicy.retryCause(1003))
+        assertEquals(PlayerPolicy.RetryCause.PLAYER, PlayerPolicy.retryCause(4003))
+        assertEquals("Mạng chập chờn · đang kết nối lại (1/4)…", PlayerPolicy.retryNotice(2001, 1))
+        assertEquals("Trình phát gặp trục trặc · đang nạp lại (2/4)…", PlayerPolicy.retryNotice(3001, 2))
+    }
 }

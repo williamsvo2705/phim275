@@ -85,6 +85,25 @@ object PlayerPolicy {
     /** Thời gian chờ trước lần thử lại thứ [attempt] (1, 2, …), hoặc null = thôi, báo lỗi. */
     fun retryDelayMs(attempt: Int): Long? = RETRY_DELAYS_MS.getOrNull(attempt - 1)
 
+    /** Vì sao phải nạp lại — để câu thông báo nói đúng chỗ hỏng (mạng nhà nhanh mà báo "mạng chập chờn" là báo oan). */
+    enum class RetryCause { NETWORK, SERVER, PLAYER }
+
+    /** [errorCode] = PlaybackException.errorCode của Media3 (2001/2002: không nối được / quá hạn; 2003–2005: máy chủ trả sai). */
+    fun retryCause(errorCode: Int): RetryCause = when (errorCode) {
+        2001, 2002 -> RetryCause.NETWORK
+        2003, 2004, 2005 -> RetryCause.SERVER
+        else -> RetryCause.PLAYER
+    }
+
+    fun retryNotice(errorCode: Int, attempt: Int): String {
+        val what = when (retryCause(errorCode)) {
+            RetryCause.NETWORK -> "Mạng chập chờn · đang kết nối lại"
+            RetryCause.SERVER -> "Máy chủ phim trả lỗi · đang thử lại"
+            RetryCause.PLAYER -> "Trình phát gặp trục trặc · đang nạp lại"
+        }
+        return "$what ($attempt/${RETRY_DELAYS_MS.size})…"
+    }
+
     // ── "Bạn vẫn đang xem chứ?" ──
     /** Tự chuyển quá ngần này tập liên tiếp mà không ai bấm remote → hỏi lại trước khi phát tiếp. */
     const val STILL_WATCHING_AFTER = 3

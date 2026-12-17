@@ -36,11 +36,13 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.UriUtil
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
@@ -50,8 +52,13 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.util.EventLogger
 import phim275.tv.com.BuildConfig
 import phim275.tv.com.R
@@ -60,10 +67,12 @@ import phim275.tv.com.data.NextEpisodePolicy
 import phim275.tv.com.data.PlaybackCodec
 import phim275.tv.com.data.PlayerOptions
 import phim275.tv.com.data.PlayerPolicy
+import phim275.tv.com.data.ReadAheadPolicy
 import phim275.tv.com.data.SeekPolicy
 import phim275.tv.com.data.SmoothResult
 import phim275.tv.com.data.SmoothStream
 import phim275.tv.com.data.SmoothSubtitle
+import java.io.IOException
 import java.util.Calendar
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -128,6 +137,18 @@ class SmoothPlayerActivity : Activity() {
     private var stallSinceMs = 0L
     private var stallRecoveries = 0
 
+    /** Tải trước các đoạn phim sắp tới bằng vài kết nối song song (null = không dùng được, vd. ổ đĩa gần đầy). */
+    private var readAhead: SegmentReadAhead? = null
+    /** Mốc bắt đầu và độ dài (ms) từng đoạn của playlist đang phát — để biết đoạn bị bỏ qua nằm ở phút nào. */
+    private var segmentTimesMs: List<LongArray> = emptyList()
+    /** Các đoạn máy chủ làm mất, trình phát đã nhảy qua nhưng chưa báo cho người xem: [bắt đầu, độ dài] (ms). */
+    private val skippedRanges = ArrayList<LongArray>()
+    /** Các lần đứng hình giữa chừng gần đây (hết đệm vì máy chủ phim chậm). */
+    private val stallTimes = ArrayList<Long>()
+    private var midStallSinceMs = 0L
+    private var lastSeekMs = 0L
+    private var lastQualityHintMs = 0L
+
     private var seekDeltaSec = 0
     private var seekFromMs = -1L
 
@@ -165,6 +186,8 @@ class SmoothPlayerActivity : Activity() {
     private var sublineBase = ""
     private var decoderName: String? = null
     private var bandwidthBps = 0L
+    /** Tốc độ bit của phim, ước từ các đoạn đã tải (playlist chỉ một mức thường không ghi sẵn); lấy mức cao nhất từng thấy. */
+    private var mediaBitrateBps = 0L
     private var measuredFps = 0f
     private var fpsFromMs = 0L
     private var fpsFromFrames = 0
@@ -327,6 +350,8 @@ class SmoothPlayerActivity : Activity() {
             if (finishing) return // vừa trả về trình phát của trang
             checkSleep()
             updateCard(pos, dur)
+            announceSkips(player.currentPosition)
+            syncUrgency()
             if (osdShown) renderChips()
             measureFrameRate(now)
             logFrameStats(now)
@@ -376,6 +401,7 @@ class SmoothPlayerActivity : Activity() {
             Log.i(TAG, "Khung hình: %d hiện, %d bỏ (%.1f%%) trong %.0f giây · %s".format(
                 shown, dropped, 100.0 * dropped / (shown + dropped), (now - statsAtMs) / 1000.0,
                 player.videoFormat?.let { "${it.width}x${it.height}" } ?: "?"))
+            readAhead?.stats()?.let { Log.i(TAG, "$it · đệm ${player.totalBufferedDuration / 1000} giây") }
         }
         statsAtMs = now
         statsRendered = counters.renderedOutputBufferCount
@@ -395,20 +421,34 @@ class SmoothPlayerActivity : Activity() {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(NETWORK_TIMEOUT_MS)
             .setReadTimeoutMs(NETWORK_TIMEOUT_MS)
-        // Máy chiếu ~1,6GB RAM: đệm vừa đủ (15–40 giây) thay vì mặc định tới 50 giây. Giữ lại một đoạn vừa xem
-        // để tua lùi 10 giây chạy ngay, không phải tải lại.
+        // Máy chiếu ~1,6GB RAM: đệm 40 giây (máy RAM thấp 30) thay vì mặc định 50, nhưng luôn giữ đầy — trước đây
+        // để tụt xuống 15 giây mới tải tiếp nên gặp một đoạn máy chủ trả lời chậm là hết đệm. Sau một lần đứng hình
+        // chờ đủ 4 giây mới phát lại, khỏi chạy được vài giây lại đứng. Giữ lại một đoạn vừa xem để tua lùi 10 giây
+        // chạy ngay, không phải tải lại.
         val lowRam = DeviceProfile.isLowRam(this)
+        val bufferMs = if (lowRam) 30_000 else 40_000
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 40_000, 1_500, 3_000)
+            .setBufferDurationsMs(bufferMs, bufferMs, 1_500, 4_000)
             .setBackBuffer(if (lowRam) 10_000 else 30_000, true)
             .build()
+        // Đoạn phim HLS: tải trước vài đoạn song song ra đĩa (xem SegmentReadAhead) — phần đệm thật sự vì thế dài hơn
+        // con số trên chừng nửa phút mà không tốn thêm RAM.
+        val network = withCookies(http)
+        readAhead = SegmentReadAhead.create(this, network, readAheadListener)
+        // Trang cất đoạn phim "đội lốt ảnh" (PNG dán ở đầu mỗi đoạn): bóc đi, kẻo bộ tách luồng lúc đọc được lúc không.
+        val media = DisguisedTsDataSource.Factory(readAhead?.factory ?: network) { bytes ->
+            Log.i(TAG, "Đoạn phim đội lốt ảnh → bóc $bytes byte đầu mỗi đoạn")
+        }
         // Bắt đầu ở chất lượng cao (wifi trong nhà) thay vì mức thấp rồi mới tăng dần.
         val bandwidth = DefaultBandwidthMeter.Builder(this).setInitialBitrateEstimate(INITIAL_BITRATE).build()
         val audio = AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build()
         return ExoPlayer.Builder(this, DefaultRenderersFactory(this).setEnableDecoderFallback(true))
             .setLoadControl(loadControl)
             .setBandwidthMeter(bandwidth)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(PlaylistCopyDataSource.Factory(takePlaylistCopies(), withCookies(http))))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(PlaylistCopyDataSource.Factory(takePlaylistCopies(), media))
+                    .setLoadErrorHandlingPolicy(PatientLoadErrors()),
+            )
             // Ứng dụng khác lên tiếng (trợ lý giọng nói, cuộc gọi) → tự dừng, xong thì phát tiếp.
             .setAudioAttributes(audio, true)
             .setHandleAudioBecomingNoisy(true)
@@ -427,6 +467,40 @@ class SmoothPlayerActivity : Activity() {
 
                     override fun onBandwidthEstimate(eventTime: AnalyticsListener.EventTime, totalLoadTimeMs: Int, totalBytesLoaded: Long, bitrateEstimate: Long) {
                         bandwidthBps = bitrateEstimate
+                        syncAmple()
+                    }
+
+                    override fun onLoadCompleted(eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData) {
+                        val spanMs = mediaLoadData.mediaEndTimeMs - mediaLoadData.mediaStartTimeMs
+                        if (mediaLoadData.dataType != C.DATA_TYPE_MEDIA || mediaLoadData.mediaStartTimeMs == C.TIME_UNSET ||
+                            mediaLoadData.mediaEndTimeMs == C.TIME_UNSET || spanMs < 1_000 || loadEventInfo.bytesLoaded <= 0
+                        ) return
+                        mediaBitrateBps = maxOf(mediaBitrateBps, loadEventInfo.bytesLoaded * 8_000 / spanMs)
+                        syncAmple()
+                    }
+
+                    // Lỗi tải mà ExoPlayer tự thử lại (chưa thành lỗi phát) — không ghi thì bản phát hành không để lại dấu vết.
+                    override fun onLoadError(
+                        eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData,
+                        error: IOException, wasCanceled: Boolean,
+                    ) {
+                        if (wasCanceled) return
+                        // Tên lớp lỗi của Media3 bị rút gọn trong bản phát hành → lỗi HTTP thì ghi thẳng mã trạng thái.
+                        val what = when (error) {
+                            is HttpDataSource.InvalidResponseCodeException -> "HTTP ${error.responseCode}"
+                            is HttpDataSource.HttpDataSourceException ->
+                                error.cause?.let { "${it.javaClass.simpleName}: ${it.message?.take(120)}" } ?: error.message?.take(120)
+                            else -> "${error.javaClass.simpleName}: ${error.message?.take(120)}"
+                        }
+                        Log.w(TAG, "Tải hỏng ($what) · …${loadEventInfo.uri.toString().takeLast(48)}")
+                    }
+
+                    override fun onAudioUnderrun(eventTime: AnalyticsListener.EventTime, bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) {
+                        Log.w(TAG, "Hụt tiếng: ${elapsedSinceLastFeedMs}ms không có dữ liệu âm thanh (ở giây ${eventTime.currentPlaybackPositionMs / 1000})")
+                    }
+
+                    override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+                        Log.w(TAG, "Lỗi đường tiếng: ${audioSinkError.message?.take(160)}")
                     }
                 })
             }
@@ -447,9 +521,133 @@ class SmoothPlayerActivity : Activity() {
         }
     }
 
+    /**
+     * Máy chủ bảo "chậm lại" (429) hoặc đang lỗi tạm (5xx): thử lại giãn dần 1 → 2 → 4 giây thay vì mặc định dồn dập
+     * 0 → 1 → 2 giây rồi báo lỗi. Kho Google của nhiều trang phim cứ xem liên tục một lúc là trả 429 vài lần liền;
+     * xin lại dồn dập chỉ làm nó từ chối thêm. (Đoạn phim đi qua bộ tải trước thì bộ ấy đã tự kiên nhẫn trước rồi.)
+     */
+    private class PatientLoadErrors : DefaultLoadErrorHandlingPolicy() {
+        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            val usual = super.getRetryDelayMsFor(loadErrorInfo)
+            val status = (loadErrorInfo.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: return usual
+            if (usual == C.TIME_UNSET || !ReadAheadPolicy.isThrottle(status)) return usual
+            return ReadAheadPolicy.throttleRetryDelayMs(loadErrorInfo.errorCount + 1, waited = true)
+        }
+    }
+
+    private val readAheadListener = object : SegmentReadAhead.Listener {
+        override fun onSegmentSkipped(index: Int) {
+            handler.post { if (!finishing) noteSkippedSegment(index) }
+        }
+
+        override fun onReadAheadLog(message: String) {
+            Log.i(TAG, message)
+        }
+    }
+
+    /**
+     * Đưa danh sách đoạn của tập cho bộ tải trước. Chỉ phim HLS đã có đủ danh sách (không phải phát trực tiếp), mỗi
+     * đoạn là một file riêng, không trùng địa chỉ; còn lại để ExoPlayer tự tải như thường.
+     */
+    private fun syncReadAhead() {
+        val ahead = readAhead ?: return
+        val playlist = (player.currentManifest as? HlsManifest)?.mediaPlaylist
+        val whole = playlist != null && playlist.hasEndTag && playlist.segments.none { it.byteRangeLength != C.LENGTH_UNSET.toLong() }
+        val urls = if (playlist != null && whole) playlist.segments.map { UriUtil.resolveToUri(playlist.baseUri, it.url).toString() } else emptyList()
+        if (playlist == null || urls.isEmpty() || urls.toSet().size != urls.size) {
+            segmentTimesMs = emptyList()
+            ahead.setPlaylist(emptyList())
+            return
+        }
+        segmentTimesMs = playlist.segments.map { longArrayOf(it.relativeStartTimeUs / 1000, it.durationUs / 1000) }
+        ahead.setPlaylist(urls)
+    }
+
+    /** Mạng dư sức so với phim → bộ tải trước khỏi dè sẻn lúc đệm thấp (xem [ReadAheadPolicy.linkIsAmple]). */
+    private fun syncAmple() {
+        readAhead?.setAmple(ReadAheadPolicy.linkIsAmple(bandwidthBps, mediaBitrateBps))
+    }
+
+    /** Đệm còn thấp (mới mở, vừa tua, đang đứng hình) → bộ tải trước dồn băng thông cho đoạn đang cần. */
+    private fun syncUrgency() {
+        val ahead = readAhead ?: return
+        ahead.setUrgent(player.playbackState != Player.STATE_READY || player.totalBufferedDuration < ReadAheadPolicy.URGENT_BUFFER_MS)
+    }
+
+    private fun noteSkippedSegment(index: Int) {
+        val range = segmentTimesMs.getOrNull(index) ?: return
+        Log.w(TAG, "Đoạn ${index + 1} mất trên máy chủ → nhảy qua ${range[1] / 1000} giây ở giây ${range[0] / 1000}")
+        if (skippedRanges.none { it[0] == range[0] }) skippedRanges += range
+    }
+
+    /** Phim vừa chạy tới chỗ máy chủ làm mất một đoạn → nói cho người xem biết vì sao hình nhảy. */
+    private fun announceSkips(positionMs: Long) {
+        if (skippedRanges.isEmpty() || !player.isPlaying) return
+        var lostMs = 0L
+        val each = skippedRanges.iterator()
+        while (each.hasNext()) {
+            val range = each.next()
+            if (positionMs >= range[0] - 1_000 && positionMs <= range[0] + range[1] + 4_000) {
+                lostMs += range[1]
+                each.remove()
+            }
+        }
+        if (lostMs > 0) showToast("Máy chủ của trang thiếu một đoạn phim · đã bỏ qua ${(lostMs + 500) / 1000} giây", STALL_TOAST_MS)
+    }
+
+    private fun stateName(state: Int): String = when (state) {
+        Player.STATE_IDLE -> "NGHỈ"
+        Player.STATE_BUFFERING -> "ĐANG ĐỆM"
+        Player.STATE_READY -> "SẴN SÀNG"
+        Player.STATE_ENDED -> "HẾT PHIM"
+        else -> state.toString()
+    }
+
+    /** Đứng hình giữa chừng vì hết đệm — không tính lúc mới mở, lúc tua và lúc đang nối lại sau lỗi. */
+    private fun trackStall(state: Int) {
+        val now = SystemClock.uptimeMillis()
+        if (state == Player.STATE_BUFFERING) {
+            if (!started || retryPending || !player.playWhenReady || now - lastSeekMs <= SEEK_SETTLE_MS || midStallSinceMs != 0L) return
+            midStallSinceMs = now
+            stallTimes += now
+            stallTimes.removeAll { now - it > ReadAheadPolicy.STALL_WINDOW_MS }
+            Log.w(TAG, "Đứng hình ở giây ${player.currentPosition / 1000} · mạng ~${mbps(bandwidthBps)} · ${readAhead?.stats() ?: "không tải trước"}")
+            handler.removeCallbacks(stallNote)
+            handler.postDelayed(stallNote, STALL_NOTE_MS)
+        } else if (state == Player.STATE_READY && midStallSinceMs != 0L) {
+            Log.i(TAG, "Phát lại sau ${(now - midStallSinceMs) / 100 / 10.0} giây đứng hình")
+            midStallSinceMs = 0L
+            handler.removeCallbacks(stallNote)
+        }
+    }
+
+    /** Đứng hình đã vài giây: nói rõ đang chờ máy chủ phim; bị nhiều lần thì gợi ý đổi sang mức chất lượng khác của trang. */
+    private val stallNote = Runnable {
+        if (finishing || midStallSinceMs == 0L || player.playbackState != Player.STATE_BUFFERING) return@Runnable
+        val now = SystemClock.uptimeMillis()
+        // Kho phim vừa trả 429 / 5xx: nói đúng lý do — không phải mạng nhà, cũng không phải máy chủ chậm.
+        val throttled = readAhead?.refusedWithin(THROTTLE_NOTE_WINDOW_MS) == true
+        if (ReadAheadPolicy.shouldHintOtherQuality(stallTimes, now, lastQualityHintMs, siteQualities.size > 1)) {
+            lastQualityHintMs = now
+            val why = if (throttled) "Kho phim của mức ${qualitySummary()} đang giới hạn lượt tải" else "Máy chủ của mức ${qualitySummary()} đang chậm"
+            showToast("$why · bấm ▼ rồi chọn Chất lượng để thử mức khác", STALL_HINT_TOAST_MS)
+        } else if (throttled) {
+            showToast("Kho phim của trang đang giới hạn lượt tải · đang chờ để tải tiếp…", STALL_TOAST_MS)
+        } else {
+            showToast("Máy chủ phim phản hồi chậm · đang tải tiếp…", STALL_TOAST_MS)
+        }
+    }
+
     private val playerListener = object : Player.Listener {
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            syncReadAhead()
+        }
+
         override fun onPlaybackStateChanged(state: Int) {
+            Log.i(TAG, "Trạng thái ${stateName(state)} ở giây ${player.currentPosition / 100 / 10.0} · đệm ${player.totalBufferedDuration / 100 / 10.0} giây")
             updateLoading()
+            trackStall(state)
+            syncUrgency()
             if (state != Player.STATE_ENDED && stillAsking) { // đã tua lùi khỏi cuối phim → câu hỏi hết nghĩa
                 stillAsking = false
                 refreshCard()
@@ -490,6 +688,9 @@ class SmoothPlayerActivity : Activity() {
 
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
             fpsFromMs = 0L // đo lại tốc độ khung hình sau khi tua
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                lastSeekMs = SystemClock.uptimeMillis()
+            }
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -549,7 +750,7 @@ class SmoothPlayerActivity : Activity() {
             retryPending = true
             retryBehindLive = error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
             updateLoading()
-            if (started) showToast("Mạng chập chờn · đang kết nối lại ($attempt/${PlayerPolicy.RETRY_DELAYS_MS.size})…")
+            if (started) showToast(PlayerPolicy.retryNotice(error.errorCode, attempt))
             handler.removeCallbacks(retry)
             handler.postDelayed(retry, delay)
         }
@@ -842,11 +1043,11 @@ class SmoothPlayerActivity : Activity() {
 
     private val hideToast = Runnable { toast.visibility = View.GONE }
 
-    private fun showToast(text: String) {
+    private fun showToast(text: String, ms: Long = TOAST_MS) {
         toast.text = text
         toast.visibility = View.VISIBLE
         handler.removeCallbacks(hideToast)
-        handler.postDelayed(hideToast, TOAST_MS)
+        handler.postDelayed(hideToast, ms)
     }
 
     private fun applySubtitleScale() {
@@ -873,6 +1074,7 @@ class SmoothPlayerActivity : Activity() {
             bandwidthBps.takeIf { it > 0 }?.let { "Mạng ~${mbps(it)}" },
             "Đệm ${player.totalBufferedDuration / 1000} giây",
         ).joinToString(" · ")
+        readAhead?.stats()?.let { lines += it }
         player.videoDecoderCounters?.let {
             it.ensureUpdated()
             val total = it.renderedOutputBufferCount + it.droppedBufferCount
@@ -1668,6 +1870,9 @@ class SmoothPlayerActivity : Activity() {
         if (released || !::player.isInitialized) return
         released = true
         releaseEnhancer()
+        // Trước player.release(): luồng tải của ExoPlayer đang chờ dữ liệu từ bộ tải trước được đánh thức ngay.
+        readAhead?.release()
+        readAhead = null
         player.release()
     }
 
@@ -1736,6 +1941,12 @@ class SmoothPlayerActivity : Activity() {
         private const val RETRY_RESET_MS = 30_000L
         private const val STALL_MS = 7_000L
         private const val STALL_BUFFER_MS = 4_000L
+        /** Vừa tua xong: vài giây đệm lại là chuyện thường, không tính là đứng hình. */
+        private const val SEEK_SETTLE_MS = 2_500L
+        private const val STALL_NOTE_MS = 3_000L
+        private const val THROTTLE_NOTE_WINDOW_MS = 30_000L
+        private const val STALL_TOAST_MS = 4_000L
+        private const val STALL_HINT_TOAST_MS = 7_000L
         private const val SCREEN_RELEASE_MS = 5 * 60_000L
         private const val SLEEP_WARN_MS = 60_000L
         private const val SLEEP_EXTEND_MIN = 30
